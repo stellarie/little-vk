@@ -5,17 +5,17 @@ Per configuration:
   tokens/s  mean and stddev from llama-bench over 5 repetitions
   cores     process CPU time over wall time for one repetition, found by running
             r=5 and r=1 and subtracting, so model load and warm-up cancel
-  gpu_pct   busiest GPU engine of the process, from typeperf, on a longer run (Vulkan only)
+  gpu_pct   busiest GPU engine of the process, from DRM fdinfo, on a longer run (Vulkan only)
 
     uv run --project vulkan python vulkan/bench/llama.py [--quick]
-Writes vulkan/results/llama.json. Build the models first with make_gguf.py.
+Writes vulkan/results/llama.json. Build llama.cpp (README) and the models (make_gguf.py) first.
 """
 from __future__ import annotations
 
 import argparse
-import ctypes
 import json
 import os
+import resource
 import subprocess
 import sys
 import time
@@ -23,20 +23,20 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 from little_vk.benchlib import GpuSampler, load_snapshot, write_json  # noqa: E402
-from little_vk.host import _load  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = ROOT / "results" / "models"
-CPU_EXE = ROOT / "third_party" / "llama-cpu" / "llama-bench.exe"
-VK_EXE = ROOT / "third_party" / "llama-vulkan" / "llama-bench.exe"
+LLAMA_SRC = ROOT / "third_party" / "llama.cpp"
+CPU_EXE = Path(os.environ.get("LLAMA_BENCH_CPU", LLAMA_SRC / "build-cpu" / "bin" / "llama-bench"))
+VK_EXE = Path(os.environ.get("LLAMA_BENCH_VULKAN", LLAMA_SRC / "build-vulkan" / "bin" / "llama-bench"))
 TYPES = ["F16", "Q8_0", "Q4_K_M", "TQ2_0"]
 TESTS = {"pp512": ["-p", "512", "-n", "0"], "tg128": ["-p", "0", "-n", "128"]}
 
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-kernel32.OpenProcess.restype = ctypes.c_void_p
-kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-kernel32.QueryProcessCycleTime.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64)]
-kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+def children_cpu_s() -> float:
+    """CPU seconds of all reaped child processes. Runs are sequential, so deltas isolate one child."""
+    r = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return r.ru_utime + r.ru_stime
 
 
 def child_env(vulkan: bool) -> dict:
@@ -50,26 +50,23 @@ def child_env(vulkan: bool) -> dict:
 
 def run(exe: Path, model: str, ngl: int, threads: int, test: str, reps: int, vulkan: bool,
         sampler: bool = False) -> dict:
-    tsc = _load().vkh_tsc_hz()
     cmd = [str(exe), "-m", str(MODELS / f"nano-{model}.gguf"), "-ngl", str(ngl), "-t", str(threads),
            *TESTS[test], "-r", str(reps), "-o", "json"]
+    cpu0 = children_cpu_s()
     t0 = time.perf_counter()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                             env=child_env(vulkan), cwd=str(ROOT))
-    handle = kernel32.OpenProcess(0x1000, 0, proc.pid)
     gs = GpuSampler(proc.pid).start() if sampler else None
     out, err = proc.communicate()
     wall = time.perf_counter() - t0
-    cyc = ctypes.c_uint64()
-    kernel32.QueryProcessCycleTime(handle, ctypes.byref(cyc))
-    kernel32.CloseHandle(handle)
+    cpu = children_cpu_s() - cpu0
     gpu = gs.stop() if gs else None
     if proc.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd)}\n{err[-1500:]}")
     text = out[out.index("["):]
     rec = json.loads(text)[0]
     return {"avg_ts": rec["avg_ts"], "stddev_ts": rec["stddev_ts"], "samples_ts": rec["samples_ts"],
-            "wall_s": wall, "cpu_s": cyc.value / tsc, "gpu": gpu, "backends": rec.get("backends"),
+            "wall_s": wall, "cpu_s": cpu, "gpu": gpu, "backends": rec.get("backends"),
             "model_size": rec.get("model_size"), "model_n_params": rec.get("model_n_params")}
 
 

@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 from little_vk import pack as pk
-from little_vk.host import push
+from little_vk.host import VkError, push
 from little_vk.kernels import ceil_div
 
 
@@ -115,6 +115,45 @@ def test_attention(ctx, rng, length):
         p /= p.sum()
         ref[h] = p @ vc.reshape(length, heads, 32)[:, h]
     np.testing.assert_allclose(o.read(np.float32, heads * 32).reshape(heads, 32), ref, rtol=2e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("length", [0, 513, 100000])
+def test_attention_rejects_bad_kv_length(ctx, length):
+    heads = 8
+    bufs = [ctx.zeros(3 * heads * 32 * 4), ctx.zeros(4096), ctx.zeros(4096), ctx.zeros(heads * 32 * 4)]
+    pc = push("IIfI", length, heads, 1.0, 0)
+    pipe = ctx.pipe("attn_decode")
+    for call in (lambda c: c.dispatch(pipe, bufs, pc, (heads,)),
+                 lambda c: c.dispatch_n(pipe, bufs, pc, (heads,), 2)):
+        cmd = ctx.cmd().begin()
+        with pytest.raises(ValueError, match="KV length"):
+            call(cmd)
+        assert cmd.n_dispatch == 0
+
+
+def test_decode_net_rejects_bad_kv_length(ctx):
+    from little_vk.decode import DecodeNet
+    from little_vk.kernels import F32
+    for length in (0, 513):
+        with pytest.raises(ValueError, match="KV length"):
+            DecodeNet(ctx, F32, layers=1, kv_len=length)
+
+
+@pytest.mark.parametrize("name", ["attn_decode", "argmax"])
+def test_subgroup_floor(ctx, name):
+    info = ctx.info
+    assert info["min_subgroup_size"] <= 32 <= info["max_subgroup_size"]
+    assert ctx.pipe(name).subgroup >= 32
+    with pytest.raises(VkError, match="subgroup size >= 32"):
+        ctx.pipe(name, 16)
+
+
+def test_unsupported_subgroup_size_fails_at_creation(ctx):
+    too_big = 2 * ctx.info["max_subgroup_size"]
+    with pytest.raises(VkError, match="outside device range"):
+        ctx.pipe("tiny", too_big)
+    with pytest.raises(VkError, match="power of two"):
+        ctx.pipe("tiny", 48)
 
 
 def test_embed_gather_and_argmax(ctx, rng):

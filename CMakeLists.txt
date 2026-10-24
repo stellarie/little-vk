@@ -7,17 +7,20 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-set(VK_HEADERS "${CMAKE_SOURCE_DIR}/third_party/vulkan-headers/Vulkan-Headers-vulkan-sdk-1.4.309.0/include"
-    CACHE PATH "Khronos Vulkan headers (include dir)")
-set(GLSLANG "${CMAKE_SOURCE_DIR}/third_party/glslang/bin/glslang.exe"
-    CACHE FILEPATH "glslang CLI that compiles GLSL to SPIR-V")
+# Vulkan headers only. The C host loads libvulkan.so.1 with dlopen at run time.
+find_package(Vulkan REQUIRED)
+find_program(GLSLANG NAMES glslangValidator glslang
+             DOC "glslang CLI that compiles GLSL to SPIR-V")
+if(NOT GLSLANG)
+  message(FATAL_ERROR "glslangValidator or glslang not found: install the glslang package")
+endif()
 
 add_library(little_vk SHARED src/vkhost.c)
-target_include_directories(little_vk PRIVATE include ${VK_HEADERS})
+target_include_directories(little_vk PRIVATE include ${Vulkan_INCLUDE_DIRS})
+target_link_libraries(little_vk PRIVATE ${CMAKE_DL_LIBS})
+set_target_properties(little_vk PROPERTIES C_VISIBILITY_PRESET hidden)
 # The {sType} initializer idiom leaves the other fields zero on purpose.
 target_compile_options(little_vk PRIVATE -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers)
-# Static runtime so the DLL loads without the scoop gcc bin dir on PATH.
-target_link_options(little_vk PRIVATE -static-libgcc)
 
 # shaders/variants.txt is the single list of compiled kernels.
 # Python reads the same file to learn binding and push-constant sizes.
