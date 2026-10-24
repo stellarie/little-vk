@@ -1,0 +1,23 @@
+#version 450
+// out[t,h] = sum over slots j of y2[pos[t*topk+j], h] (+ shared[t,h]).
+// y2 rows are already scaled by the gate weights (EPI_RW in the down GEMM).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Y2 { float y2[]; };
+layout(std430, binding = 1) readonly buffer Pos { int pos[]; };
+layout(std430, binding = 2) readonly buffer Sh { float shared_out[]; };
+layout(std430, binding = 3) buffer Out { float outv[]; };
+layout(push_constant) uniform P { uint T; uint H; uint topk; uint ld2; uint ldo; } pc;
+void main()
+{
+    uint h = gl_GlobalInvocationID.x;
+    uint t = gl_WorkGroupID.y;
+    if (h >= pc.H) return;
+    float s = 0.0;
+    for (uint j = 0u; j < pc.topk; j++) s += y2[uint(pos[t * pc.topk + j]) * pc.ld2 + h];
+#ifdef HAS_SHARED
+    s += shared_out[t * pc.ldo + h];
+#endif
+    outv[t * pc.ldo + h] = s;
+}

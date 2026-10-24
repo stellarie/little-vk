@@ -1,0 +1,142 @@
+#version 450
+// Tiled GEMM with int8 weights (fp16 scale per 32) and int8 activations (scale per row).
+// Each K step is one 32-value block: eight dot4 per output, then one scale multiply.
+// GROUPED, AGATHER, EPI_RW work as in gemm_fp.comp. Weights and activations
+// move through shared memory as ivec4 (16 int8 values).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+#ifndef BM
+#define BM 64
+#endif
+#ifndef BN
+#define BN 64
+#endif
+#ifndef TM
+#define TM 4
+#endif
+#define TN 4
+#define NT ((BM / TM) * (BN / TN))
+
+layout(local_size_x = NT) in;
+
+layout(std430, binding = 0) readonly buffer W { ivec4 w[]; };
+layout(std430, binding = 1) readonly buffer S { float16_t sc[]; };
+layout(std430, binding = 2) readonly buffer Xq { ivec4 xq[]; };
+layout(std430, binding = 3) readonly buffer Xs { float xs[]; };
+layout(std430, binding = 4) buffer Y { float y[]; };
+layout(std430, binding = 5) readonly buffer Rm { int rowmap[]; };
+layout(std430, binding = 6) readonly buffer Tl { ivec4 tiles[]; };
+layout(std430, binding = 7) readonly buffer Rw { float rw[]; };
+
+layout(push_constant) uniform P {
+    uint N;         // output columns
+    uint M;         // rows (ungrouped)
+    uint nb;        // 32-value blocks per row
+    uint ldy;       // row pitch of Y in floats
+    uint wstride;   // GROUPED: weight rows per expert (N)
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+shared ivec4 Xt[BM][2];
+shared ivec4 Wt[BN][2];
+shared float Wsc[BN];
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint n0 = gl_WorkGroupID.x * uint(BN);
+    uint row0, nrows, expert;
+#ifdef GROUPED
+    ivec4 tl = tiles[gl_WorkGroupID.y];
+    expert = uint(tl.x);
+    row0 = uint(tl.y);
+    nrows = uint(tl.z);
+#else
+    expert = 0u;
+    row0 = gl_WorkGroupID.y * uint(BM);
+    nrows = min(uint(BM), pc.M - row0);
+#endif
+    uint wrow0 = expert * pc.wstride;
+    uint ty = tid / uint(BN / TN);
+    uint tx = tid % uint(BN / TN);
+
+    float acc[TM][TN];
+    [[unroll]] for (int i = 0; i < TM; i++)
+        [[unroll]] for (int j = 0; j < TN; j++) acc[i][j] = 0.0;
+
+    for (uint b = 0u; b < pc.nb; b++) {
+        for (uint i = tid; i < uint(BM * 2); i += uint(NT)) {
+            uint m = i >> 1;
+            uint h = i & 1u;
+            ivec4 v = ivec4(0);
+            if (m < nrows) {
+                uint gr = row0 + m;
+#ifdef AGATHER
+                uint ar = uint(rowmap[gr]);
+#else
+                uint ar = gr;
+#endif
+                v = xq[(ar * pc.nb + b) * 2u + h];
+            }
+            Xt[m][h] = v;
+        }
+        for (uint i = tid; i < uint(BN * 2); i += uint(NT)) {
+            uint n = i >> 1;
+            uint h = i & 1u;
+            ivec4 v = ivec4(0);
+            if (n0 + n < pc.N) v = w[((wrow0 + n0 + n) * pc.nb + b) * 2u + h];
+            Wt[n][h] = v;
+        }
+        for (uint i = tid; i < uint(BN); i += uint(NT)) {
+            float s = 0.0;
+            if (n0 + i < pc.N) s = float(sc[(wrow0 + n0 + i) * pc.nb + b]);
+            Wsc[i] = s;
+        }
+        barrier();
+
+        ivec4 xr[TM][2];
+        [[unroll]] for (int i = 0; i < TM; i++) {
+            xr[i][0] = Xt[ty * uint(TM) + uint(i)][0];
+            xr[i][1] = Xt[ty * uint(TM) + uint(i)][1];
+        }
+        [[unroll]] for (int j = 0; j < TN; j++) {
+            ivec4 w0 = Wt[tx * uint(TN) + uint(j)][0];
+            ivec4 w1 = Wt[tx * uint(TN) + uint(j)][1];
+            float ws = Wsc[tx * uint(TN) + uint(j)];
+            [[unroll]] for (int i = 0; i < TM; i++) {
+                int s = dotPacked4x8AccSatEXT(xr[i][0].x, w0.x, 0);
+                s = dotPacked4x8AccSatEXT(xr[i][0].y, w0.y, s);
+                s = dotPacked4x8AccSatEXT(xr[i][0].z, w0.z, s);
+                s = dotPacked4x8AccSatEXT(xr[i][0].w, w0.w, s);
+                s = dotPacked4x8AccSatEXT(xr[i][1].x, w1.x, s);
+                s = dotPacked4x8AccSatEXT(xr[i][1].y, w1.y, s);
+                s = dotPacked4x8AccSatEXT(xr[i][1].z, w1.z, s);
+                s = dotPacked4x8AccSatEXT(xr[i][1].w, w1.w, s);
+                acc[i][j] += float(s) * ws;
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (int i = 0; i < TM; i++) {
+        uint lr = ty * uint(TM) + uint(i);
+        if (lr < nrows) {
+            uint row = row0 + lr;
+#ifdef AGATHER
+            float s = xs[uint(rowmap[row])];
+#else
+            float s = xs[row];
+#endif
+#ifdef EPI_RW
+            s *= rw[row];
+#endif
+            [[unroll]] for (int j = 0; j < TN; j++) {
+                uint col = n0 + tx * uint(TN) + uint(j);
+                if (col < pc.N) y[row * pc.ldy + col] = acc[i][j] * s;
+            }
+        }
+    }
+}

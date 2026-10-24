@@ -1,0 +1,76 @@
+#version 450
+// Single-token attention over a static KV cache. One workgroup per head.
+// Cache layout [L][H*32]. The q vector is the first H*32 floats of qkv.
+// L must be at most 512.
+// Scores: four lanes share a position and read its 32 keys as two vec4 each,
+// so a position is one 128-byte line. Values: 32 lanes cover the head
+// dimension, eight lane groups split the positions.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Qkv { vec4 qkv[]; };
+layout(std430, binding = 1) readonly buffer Kc { vec4 kc[]; };
+layout(std430, binding = 2) readonly buffer Vc { float vc[]; };
+layout(std430, binding = 3) buffer O { float o[]; };
+layout(push_constant) uniform P { uint L; uint H; float scale; uint ldo; } pc;
+
+shared float sc[512];
+shared float red[8];
+shared float part[8][32];
+
+void main()
+{
+    uint t = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint stride4 = pc.H * 8u;  // positions are H*32 floats = H*8 vec4 apart
+    uint lane4 = t & 3u;
+    uint pos0 = t >> 2;
+
+    vec4 qa = qkv[h * 8u + lane4 * 2u];
+    vec4 qb = qkv[h * 8u + lane4 * 2u + 1u];
+
+    float mx = -3.0e38;
+    for (uint l0 = 0u; l0 < pc.L; l0 += 64u) {
+        uint l = l0 + pos0;
+        float s = 0.0;
+        if (l < pc.L) {
+            uint i = l * stride4 + h * 8u + lane4 * 2u;
+            s = dot(qa, kc[i]) + dot(qb, kc[i + 1u]);
+        }
+        s = subgroupClusteredAdd(s, 4u) * pc.scale;
+        if (l < pc.L) {
+            if (lane4 == 0u) sc[l] = s;
+            mx = max(mx, s);
+        }
+    }
+    mx = subgroupMax(mx);
+    if (subgroupElect()) red[gl_SubgroupID] = mx;
+    barrier();
+    float m = red[0];
+    for (uint i = 1u; i < gl_NumSubgroups; i++) m = max(m, red[i]);
+    barrier();
+    float sum = 0.0;
+    for (uint l = t; l < pc.L; l += 256u) {
+        float e = exp(sc[l] - m);
+        sc[l] = e;
+        sum += e;
+    }
+    sum = subgroupAdd(sum);
+    if (subgroupElect()) red[gl_SubgroupID] = sum;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) tot += red[i];
+    float inv = 1.0 / tot;
+
+    uint d = t & 31u;
+    uint g = t >> 5;
+    float acc = 0.0;
+    for (uint l = g; l < pc.L; l += 8u) acc += sc[l] * vc[l * pc.H * 32u + h * 32u + d];
+    part[g][d] = acc;
+    barrier();
+    if (g == 0u) {
+        float r = 0.0;
+        for (uint i = 0u; i < 8u; i++) r += part[i][d];
+        o[h * 32u + d] = r * inv;
+    }
+}

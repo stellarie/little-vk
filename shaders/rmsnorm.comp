@@ -1,0 +1,74 @@
+#version 450
+// RMSNorm of one row per workgroup: out = x * rsqrt(mean(x^2) + eps) * g.
+// QUANT writes int8 activations instead of fp32, as quant_rows.comp does.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 1) readonly buffer G { vec4 g[]; };
+layout(std430, binding = 2) buffer O { vec4 o[]; };
+layout(std430, binding = 3) buffer Xq { int xq[]; };
+layout(std430, binding = 4) buffer Xs { float xs[]; };
+layout(std430, binding = 5) buffer Xsum { int xsum[]; };
+// kq = K / 4, kpq = padded K / 4 (output row pitch in vec4 or int).
+layout(push_constant) uniform P { uint kq; float eps; uint kpq; uint pad; } pc;
+
+shared float sh[2];
+shared float sh2[2];
+
+void main()
+{
+    uint t = gl_LocalInvocationID.x;
+    uint r = gl_WorkGroupID.x;
+    uint iters = (pc.kq + 63u) / 64u;
+    float ss = 0.0;
+    for (uint j = 0u; j < iters; j++) {
+        uint q = t + j * 64u;
+        if (q < pc.kq) {
+            vec4 v = x[r * pc.kq + q];
+            ss += dot(v, v);
+        }
+    }
+    ss = subgroupAdd(ss);
+    if (subgroupElect()) sh[gl_SubgroupID] = ss;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) tot += sh[i];
+    float scale = inversesqrt(tot / float(pc.kq * 4u) + pc.eps);
+#ifndef QUANT
+    for (uint j = 0u; j < iters; j++) {
+        uint q = t + j * 64u;
+        if (q < pc.kq) o[r * pc.kpq + q] = x[r * pc.kq + q] * scale * g[q];
+    }
+#else
+    float mx = 0.0;
+    for (uint j = 0u; j < iters; j++) {
+        uint q = t + j * 64u;
+        if (q < pc.kq) {
+            vec4 v = abs(x[r * pc.kq + q] * scale * g[q]);
+            mx = max(mx, max(max(v.x, v.y), max(v.z, v.w)));
+        }
+    }
+    mx = subgroupMax(mx);
+    if (subgroupElect()) sh2[gl_SubgroupID] = mx;
+    barrier();
+    float amax = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) amax = max(amax, sh2[i]);
+    float inv = amax > 0.0 ? 127.0 / amax : 0.0;
+    uint iters_p = (pc.kpq + 63u) / 64u;
+    for (uint j = 0u; j < iters_p; j++) {
+        uint q = t + j * 64u;
+        int s = 0;
+        if (q < pc.kpq) {
+            vec4 v = vec4(0.0);
+            if (q < pc.kq) v = x[r * pc.kq + q] * scale * g[q] * inv;
+            ivec4 i4 = clamp(ivec4(roundEven(v)), ivec4(-127), ivec4(127));
+            xq[r * pc.kpq + q] = (i4.x & 255) | ((i4.y & 255) << 8) | ((i4.z & 255) << 16) | ((i4.w & 255) << 24);
+            s = i4.x + i4.y + i4.z + i4.w;
+        }
+        int bs = subgroupClusteredAdd(s, 32u);
+        if (q < pc.kpq && (q & 31u) == 0u) xsum[r * ((pc.kpq * 4u + 127u) / 128u) + (q >> 5)] = bs;
+    }
+    if (t == 0u) xs[r] = amax / 127.0;
+#endif
+}

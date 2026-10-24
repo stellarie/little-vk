@@ -1,0 +1,52 @@
+#version 450
+// Memory bandwidth. BW_READ: xor-reduce. BW_COPY: src to dst. BW_WRITE: store.
+// Four independent accesses per step keep enough loads in flight.
+// reps repeats the pass inside one dispatch, so a small buffer is read from
+// cache many times without paying a dispatch gap per pass.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Src { uvec4 src[]; };
+layout(std430, binding = 1) buffer Dst { uvec4 dst[]; };
+layout(push_constant) uniform P { uint n; uint stride; uint reps; } pc;
+
+void main()
+{
+    uint gid = gl_GlobalInvocationID.x;
+    uint s = pc.stride;
+    uint n = pc.n;
+#if defined(BW_READ)
+    uvec4 acc = uvec4(0u);
+    for (uint r = 0u; r < pc.reps; r++) {
+        uint i = gid;
+        for (; i + 3u * s < n; i += 4u * s) {
+            uvec4 a = src[i];
+            uvec4 b = src[i + s];
+            uvec4 c = src[i + 2u * s];
+            uvec4 d = src[i + 3u * s];
+            acc ^= a ^ b ^ c ^ d;
+        }
+        for (; i < n; i += s) acc ^= src[i];
+        acc += uvec4(r);
+    }
+    dst[gid] = acc;
+#elif defined(BW_COPY)
+    for (uint r = 0u; r < pc.reps; r++) {
+        uint i = gid;
+        for (; i + 3u * s < n; i += 4u * s) {
+            uvec4 a = src[i];
+            uvec4 b = src[i + s];
+            uvec4 c = src[i + 2u * s];
+            uvec4 d = src[i + 3u * s];
+            dst[i] = a;
+            dst[i + s] = b;
+            dst[i + 2u * s] = c;
+            dst[i + 3u * s] = d;
+        }
+        for (; i < n; i += s) dst[i] = src[i];
+    }
+#elif defined(BW_WRITE)
+    for (uint r = 0u; r < pc.reps; r++)
+        for (uint i = gid; i < n; i += s) dst[i] = uvec4(i, i + 1u, i + 2u, r);
+#endif
+}

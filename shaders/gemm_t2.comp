@@ -1,0 +1,163 @@
+#version 450
+// Tiled GEMM with ternary weights (2-bit codes, fp16 scale per 128) and int8 activations.
+// Each K step is one 128-value block. Codes are value + 1, so the block result is
+// dot(code, x) - sum(x). Layout of a weight word: see python/little_vk/pack.py.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+#ifndef BM
+#define BM 64
+#endif
+#ifndef BN
+#define BN 64
+#endif
+#ifndef TM
+#define TM 4
+#endif
+#define TN 4
+#define NT ((BM / TM) * (BN / TN))
+
+layout(local_size_x = NT) in;
+
+layout(std430, binding = 0) readonly buffer W { uvec4 w[]; };
+layout(std430, binding = 1) readonly buffer S { float16_t sc[]; };
+layout(std430, binding = 2) readonly buffer Xq { ivec4 xq[]; };
+layout(std430, binding = 3) readonly buffer Xs { float xs[]; };
+layout(std430, binding = 4) buffer Y { float y[]; };
+layout(std430, binding = 5) readonly buffer Rm { int rowmap[]; };
+layout(std430, binding = 6) readonly buffer Tl { ivec4 tiles[]; };
+layout(std430, binding = 7) readonly buffer Rw { float rw[]; };
+layout(std430, binding = 8) readonly buffer Xsum { int xsum[]; };
+
+layout(push_constant) uniform P {
+    uint N;
+    uint M;
+    uint nb;       // 128-value blocks per row
+    uint ldy;
+    uint wstride;  // GROUPED: weight rows per expert
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+shared ivec4 Xt[BM][8];
+shared uvec4 Wt[BN][2];
+shared float Wsc[BN];
+shared int Xsm[BM];
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint n0 = gl_WorkGroupID.x * uint(BN);
+    uint row0, nrows, expert;
+#ifdef GROUPED
+    ivec4 tl = tiles[gl_WorkGroupID.y];
+    expert = uint(tl.x);
+    row0 = uint(tl.y);
+    nrows = uint(tl.z);
+#else
+    expert = 0u;
+    row0 = gl_WorkGroupID.y * uint(BM);
+    nrows = min(uint(BM), pc.M - row0);
+#endif
+    uint wrow0 = expert * pc.wstride;
+    uint ty = tid / uint(BN / TN);
+    uint tx = tid % uint(BN / TN);
+
+    float acc[TM][TN];
+    [[unroll]] for (int i = 0; i < TM; i++)
+        [[unroll]] for (int j = 0; j < TN; j++) acc[i][j] = 0.0;
+
+    for (uint b = 0u; b < pc.nb; b++) {
+        for (uint i = tid; i < uint(BM * 8); i += uint(NT)) {
+            uint m = i >> 3;
+            uint h = i & 7u;
+            ivec4 v = ivec4(0);
+            if (m < nrows) {
+                uint gr = row0 + m;
+#ifdef AGATHER
+                uint ar = uint(rowmap[gr]);
+#else
+                uint ar = gr;
+#endif
+                v = xq[(ar * pc.nb + b) * 8u + h];
+            }
+            Xt[m][h] = v;
+        }
+        for (uint i = tid; i < uint(BM); i += uint(NT)) {
+            int s = 0;
+            if (i < nrows) {
+                uint gr = row0 + i;
+#ifdef AGATHER
+                uint ar = uint(rowmap[gr]);
+#else
+                uint ar = gr;
+#endif
+                s = xsum[ar * pc.nb + b];
+            }
+            Xsm[i] = s;
+        }
+        for (uint i = tid; i < uint(BN * 2); i += uint(NT)) {
+            uint n = i >> 1;
+            uint h = i & 1u;
+            uvec4 v = uvec4(0u);
+            if (n0 + n < pc.N) v = w[((wrow0 + n0 + n) * pc.nb + b) * 2u + h];
+            Wt[n][h] = v;
+        }
+        for (uint i = tid; i < uint(BN); i += uint(NT)) {
+            float s = 0.0;
+            if (n0 + i < pc.N) s = float(sc[(wrow0 + n0 + i) * pc.nb + b]);
+            Wsc[i] = s;
+        }
+        barrier();
+
+        int si[TM][TN];
+        [[unroll]] for (int i = 0; i < TM; i++)
+            [[unroll]] for (int j = 0; j < TN; j++) si[i][j] = 0;
+        [[unroll]] for (uint wi = 0u; wi < 8u; wi++) {
+            ivec4 xw[TM];
+            [[unroll]] for (int i = 0; i < TM; i++) xw[i] = Xt[ty * uint(TM) + uint(i)][wi];
+            [[unroll]] for (int j = 0; j < TN; j++) {
+                uvec4 wv = Wt[tx * uint(TN) + uint(j)][wi >> 2];
+                uint u = wv[wi & 3u];
+                int c0 = int(u & 0x03030303u);
+                int c1 = int((u >> 2) & 0x03030303u);
+                int c2 = int((u >> 4) & 0x03030303u);
+                int c3 = int((u >> 6) & 0x03030303u);
+                [[unroll]] for (int i = 0; i < TM; i++) {
+                    int s = si[i][j];
+                    s = dotPacked4x8AccSatEXT(c0, xw[i].x, s);
+                    s = dotPacked4x8AccSatEXT(c1, xw[i].y, s);
+                    s = dotPacked4x8AccSatEXT(c2, xw[i].z, s);
+                    s = dotPacked4x8AccSatEXT(c3, xw[i].w, s);
+                    si[i][j] = s;
+                }
+            }
+        }
+        [[unroll]] for (int j = 0; j < TN; j++) {
+            float ws = Wsc[tx * uint(TN) + uint(j)];
+            [[unroll]] for (int i = 0; i < TM; i++)
+                acc[i][j] += float(si[i][j] - Xsm[ty * uint(TM) + uint(i)]) * ws;
+        }
+        barrier();
+    }
+
+    [[unroll]] for (int i = 0; i < TM; i++) {
+        uint lr = ty * uint(TM) + uint(i);
+        if (lr < nrows) {
+            uint row = row0 + lr;
+#ifdef AGATHER
+            float s = xs[uint(rowmap[row])];
+#else
+            float s = xs[row];
+#endif
+#ifdef EPI_RW
+            s *= rw[row];
+#endif
+            [[unroll]] for (int j = 0; j < TN; j++) {
+                uint col = n0 + tx * uint(TN) + uint(j);
+                if (col < pc.N) y[row * pc.ldy + col] = acc[i][j] * s;
+            }
+        }
+    }
+}

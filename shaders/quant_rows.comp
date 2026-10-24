@@ -1,0 +1,88 @@
+#version 450
+// Per-row int8 quantization of activations: one workgroup per output row.
+//   xq[r]   = clamp(roundEven(v * 127 / amax), -127, 127), four int8 per int
+//   xs[r]   = amax / 127
+//   xsum[r] = sum of xq per 128 values (used by the ternary kernel)
+// GATHER: source row is rowmap[r]. SWIGLU: v = silu(gate) * up, with the up
+// half at column offset up_off of the same source row.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer Rm { int rowmap[]; };
+layout(std430, binding = 2) buffer Xq { int xq[]; };
+layout(std430, binding = 3) buffer Xs { float xs[]; };
+layout(std430, binding = 4) buffer Xsum { int xsum[]; };
+
+layout(push_constant) uniform P {
+    uint kp;      // padded columns of the output row, multiple of 128
+    uint kvalid;  // columns that hold data; the rest quantize to zero
+    uint lda;     // row pitch of A in floats
+    uint up_off;  // SWIGLU: column offset of the up half
+} pc;
+
+shared float sh[8];
+
+vec4 load4(uint row, uint k)
+{
+    vec4 v = vec4(0.0);
+    [[unroll]] for (uint c = 0u; c < 4u; c++) {
+        uint kk = k + c;
+        if (kk < pc.kvalid) {
+#ifdef SWIGLU
+            float g = a[row * pc.lda + kk];
+            float u = a[row * pc.lda + pc.up_off + kk];
+            v[c] = silu(g) * u;
+#else
+            v[c] = a[row * pc.lda + kk];
+#endif
+        }
+    }
+    return v;
+}
+
+void main()
+{
+    uint r = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+#ifdef GATHER
+    uint srow = uint(rowmap[r]);
+#else
+    uint srow = r;
+#endif
+    uint kq = pc.kp / 4u;
+    uint iters = (kq + 255u) / 256u;
+
+    float mx = 0.0;
+    for (uint j = 0u; j < iters; j++) {
+        uint q = t + j * 256u;
+        if (q < kq) {
+            vec4 v = abs(load4(srow, q * 4u));
+            mx = max(mx, max(max(v.x, v.y), max(v.z, v.w)));
+        }
+    }
+    mx = subgroupMax(mx);
+    if (subgroupElect()) sh[gl_SubgroupID] = mx;
+    barrier();
+    float amax = 0.0;
+    for (uint g = 0u; g < gl_NumSubgroups; g++) amax = max(amax, sh[g]);
+    float inv = amax > 0.0 ? 127.0 / amax : 0.0;
+
+    for (uint j = 0u; j < iters; j++) {
+        uint q = t + j * 256u;
+        int packed = 0;
+        int s = 0;
+        if (q < kq) {
+            vec4 v = load4(srow, q * 4u) * inv;
+            ivec4 i4 = clamp(ivec4(roundEven(v)), ivec4(-127), ivec4(127));
+            packed = (i4.x & 255) | ((i4.y & 255) << 8) | ((i4.z & 255) << 16) | ((i4.w & 255) << 24);
+            s = i4.x + i4.y + i4.z + i4.w;
+            xq[r * kq + q] = packed;
+        }
+        // 32 consecutive quads hold 128 values.
+        int bs = subgroupClusteredAdd(s, 32u);
+        if (q < kq && (q & 31u) == 0u) xsum[r * ((pc.kp + 127u) / 128u) + (q >> 5)] = bs;
+    }
+    if (t == 0u) xs[r] = amax / 127.0;
+}

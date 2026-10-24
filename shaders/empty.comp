@@ -1,0 +1,12 @@
+#version 450
+// Launch-cost probe. Writes nothing when EMPTY is set.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Out { uint outv[]; };
+void main()
+{
+#ifndef EMPTY
+    if (gl_GlobalInvocationID.x == 0u) outv[0] += 1u;
+#endif
+}

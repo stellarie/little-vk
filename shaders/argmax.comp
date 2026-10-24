@@ -1,0 +1,33 @@
+#version 450
+// Greedy sampling: tok[0] = index of the largest logit (lowest index wins ties).
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 1024) in;
+layout(std430, binding = 0) readonly buffer L { float logits[]; };
+layout(std430, binding = 1) buffer T { int tok[]; };
+layout(push_constant) uniform P { uint V; } pc;
+shared float shv[32];
+shared uint shi[32];
+void main()
+{
+    uint t = gl_LocalInvocationID.x;
+    float best = -3.0e38;
+    uint bi = 0xFFFFFFFFu;
+    for (uint i = t; i < pc.V; i += 1024u) {
+        float v = logits[i];
+        if (v > best) { best = v; bi = i; }
+    }
+    float mx = subgroupMax(best);
+    uint cand = (best == mx) ? bi : 0xFFFFFFFFu;
+    uint mi = subgroupMin(cand);
+    if (subgroupElect()) { shv[gl_SubgroupID] = mx; shi[gl_SubgroupID] = mi; }
+    barrier();
+    if (t == 0u) {
+        float gm = shv[0];
+        uint gi = shi[0];
+        for (uint i = 1u; i < gl_NumSubgroups; i++) {
+            if (shv[i] > gm || (shv[i] == gm && shi[i] < gi)) { gm = shv[i]; gi = shi[i]; }
+        }
+        tok[0] = int(gi);
+    }
+}

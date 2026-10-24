@@ -1,0 +1,143 @@
+#version 450
+// Tiled GEMM: Y[M,N] = A[M,K] * W[N,K]^T with fp32 math and fp32 or fp16 weights.
+// Workgroup tile BM x BN, thread tile TM x 4, K step BK. Pitches are in vec4.
+// GROUPED: tiles[] lists (expert, first row, rows, 0); the grid y axis walks tiles
+//          and W is offset by expert * wstride4. This is the segmented GEMM of a
+//          contiguous MoE layout: rows are already sorted by expert.
+// AGATHER: A row is rowmap[row] (token gather fused into the load).
+// ASWIGLU: A value is silu(gate) * up, read from a [gate | up] row.
+// EPI_RW:  scale each output row by rw[row].
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+#ifndef BM
+#define BM 64
+#endif
+#ifndef BN
+#define BN 64
+#endif
+#ifndef TM
+#define TM 4
+#endif
+#ifndef BK
+#define BK 16
+#endif
+#define TN 4
+#define NT ((BM / TM) * (BN / TN))
+#define TM4 (TM / 4)
+
+layout(local_size_x = NT) in;
+
+#ifdef WF16
+layout(std430, binding = 0) readonly buffer W { f16vec4 w[]; };
+#else
+layout(std430, binding = 0) readonly buffer W { vec4 w[]; };
+#endif
+layout(std430, binding = 1) readonly buffer A { vec4 a[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer Rm { int rowmap[]; };
+layout(std430, binding = 4) readonly buffer Tl { ivec4 tiles[]; };
+layout(std430, binding = 5) readonly buffer Rw { float rw[]; };
+
+layout(push_constant) uniform P {
+    uint N;        // output columns
+    uint M;        // rows (ungrouped)
+    uint kloop;    // number of BK steps
+    uint lda4;     // row pitch of A in vec4
+    uint ldk4;     // row pitch of W in vec4
+    uint ldy;      // row pitch of Y in floats
+    uint wstride4; // GROUPED: W stride per expert in vec4
+    uint up_off4;  // ASWIGLU: offset of the up half in vec4
+} pc;
+
+shared vec4 As[BK][BM / 4];
+shared vec4 Bs[BK][BN / 4];
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint n0 = gl_WorkGroupID.x * uint(BN);
+    uint row0, nrows, expert;
+#ifdef GROUPED
+    ivec4 tl = tiles[gl_WorkGroupID.y];
+    expert = uint(tl.x);
+    row0 = uint(tl.y);
+    nrows = uint(tl.z);
+#else
+    expert = 0u;
+    row0 = gl_WorkGroupID.y * uint(BM);
+    nrows = min(uint(BM), pc.M - row0);
+#endif
+    uint wbase4 = expert * pc.wstride4;
+    uint ty = tid / uint(BN / TN);
+    uint tx = tid % uint(BN / TN);
+
+    vec4 acc[TM][1];
+    [[unroll]] for (int i = 0; i < TM; i++) acc[i][0] = vec4(0.0);
+
+    for (uint ks = 0u; ks < pc.kloop; ks++) {
+        uint k4 = ks * uint(BK / 4);
+        // A tile, stored k-major so the inner loop reads TM contiguous rows.
+        for (uint i = tid; i < uint(BM * BK / 4); i += uint(NT)) {
+            uint m = i / uint(BK / 4);
+            uint kq = i % uint(BK / 4);
+            vec4 v = vec4(0.0);
+            if (m < nrows) {
+                uint gr = row0 + m;
+#ifdef AGATHER
+                uint ar = uint(rowmap[gr]);
+#else
+                uint ar = gr;
+#endif
+#ifdef ASWIGLU
+                vec4 g = a[ar * pc.lda4 + k4 + kq];
+                vec4 u = a[ar * pc.lda4 + pc.up_off4 + k4 + kq];
+                v = vec4(silu(g.x), silu(g.y), silu(g.z), silu(g.w)) * u;
+#else
+                v = a[ar * pc.lda4 + k4 + kq];
+#endif
+            }
+            As[kq * 4u + 0u][m >> 2][m & 3u] = v.x;
+            As[kq * 4u + 1u][m >> 2][m & 3u] = v.y;
+            As[kq * 4u + 2u][m >> 2][m & 3u] = v.z;
+            As[kq * 4u + 3u][m >> 2][m & 3u] = v.w;
+        }
+        for (uint i = tid; i < uint(BN * BK / 4); i += uint(NT)) {
+            uint n = i / uint(BK / 4);
+            uint kq = i % uint(BK / 4);
+            vec4 v = vec4(0.0);
+            if (n0 + n < pc.N) v = vec4(w[wbase4 + (n0 + n) * pc.ldk4 + k4 + kq]);
+            Bs[kq * 4u + 0u][n >> 2][n & 3u] = v.x;
+            Bs[kq * 4u + 1u][n >> 2][n & 3u] = v.y;
+            Bs[kq * 4u + 2u][n >> 2][n & 3u] = v.z;
+            Bs[kq * 4u + 3u][n >> 2][n & 3u] = v.w;
+        }
+        barrier();
+        [[unroll]] for (uint kk = 0u; kk < uint(BK); kk++) {
+            vec4 bv = Bs[kk][tx];
+            [[unroll]] for (int q = 0; q < TM4; q++) {
+                vec4 av = As[kk][ty * uint(TM4) + uint(q)];
+                acc[q * 4 + 0][0] += av.x * bv;
+                acc[q * 4 + 1][0] += av.y * bv;
+                acc[q * 4 + 2][0] += av.z * bv;
+                acc[q * 4 + 3][0] += av.w * bv;
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (int i = 0; i < TM; i++) {
+        uint lr = ty * uint(TM) + uint(i);
+        if (lr < nrows) {
+            uint row = row0 + lr;
+            float s = 1.0;
+#ifdef EPI_RW
+            s = rw[row];
+#endif
+            [[unroll]] for (int j = 0; j < TN; j++) {
+                uint col = n0 + tx * uint(TN) + uint(j);
+                if (col < pc.N) y[row * pc.ldy + col] = acc[i][0][j] * s;
+            }
+        }
+    }
+}

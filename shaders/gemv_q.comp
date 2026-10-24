@@ -1,0 +1,136 @@
+#version 450
+// Y[M,N] = X[M,K] * W[N,K]^T with block-scaled integer weights and int8 activations.
+// FMT_Q8: int8 weights, fp16 scale per 32 values.
+// FMT_T2: 2-bit codes (value + 1), fp16 scale per 128 values.
+// LPR lanes share one row and split its blocks; LPR must divide the wave size.
+// The integer dot of one block stays in int32; the block scale multiplies in fp32.
+// EPI_RES adds res[m,n].
+// GROUPED: grid y walks tiles[]; each tile is (expert, first row, rows <= MT) and
+//          W rows are offset by expert * N. AGATHER reads activation row rowmap[row].
+//          EPI_RW scales each output row by rw[row].
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+#ifndef MT
+#define MT 1
+#endif
+#ifndef LPR
+#define LPR 8
+#endif
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer W { uvec4 w[]; };
+layout(std430, binding = 1) readonly buffer S { float16_t sc[]; };
+layout(std430, binding = 2) readonly buffer Xq { ivec4 xq[]; };
+layout(std430, binding = 3) readonly buffer Xs { float xs[]; };
+layout(std430, binding = 4) readonly buffer Xsum { int xsum[]; };
+layout(std430, binding = 5) buffer Y { float y[]; };
+#ifdef GROUPED
+layout(std430, binding = 6) readonly buffer Rm { int rowmap[]; };
+layout(std430, binding = 7) readonly buffer Tl { ivec4 tiles[]; };
+layout(std430, binding = 8) readonly buffer Rw { float rw[]; };
+#else
+layout(std430, binding = 6) readonly buffer R { float res[]; };
+#endif
+
+layout(push_constant) uniform P {
+    uint N;    // output rows
+    uint M;    // tokens (ungrouped)
+    uint nb;   // blocks per row (Kp / 32 for q8, Kp / 128 for t2)
+    uint ldy;  // row pitch of Y and res in floats
+} pc;
+
+#define ROWS (64 / LPR)
+
+// Both formats store one block as 32 bytes of weights, two uvec4.
+#define BLOCK_W4 2u
+#if defined(FMT_Q8)
+#define BLOCK_X4 2u   // 32 int8 activations
+#else
+#define BLOCK_X4 8u   // 128 int8 activations
+#endif
+
+void main()
+{
+    uint lane = gl_LocalInvocationID.x;
+    uint sub = lane % uint(LPR);
+    uint nn = gl_WorkGroupID.x * uint(ROWS) + lane / uint(LPR);
+    uint n = min(nn, pc.N - 1u);
+    uint m0, nrows, wrow0;
+#ifdef GROUPED
+    ivec4 tl = tiles[gl_WorkGroupID.y];
+    m0 = uint(tl.y);
+    nrows = uint(tl.z);
+    wrow0 = uint(tl.x) * pc.N;
+#else
+    m0 = gl_WorkGroupID.y * uint(MT);
+    nrows = min(uint(MT), pc.M - m0);
+    wrow0 = 0u;
+#endif
+
+    uint arow[MT];
+    [[unroll]] for (int t = 0; t < MT; t++) {
+        uint row = m0 + min(uint(t), nrows - 1u);
+#ifdef AGATHER
+        arow[t] = uint(rowmap[row]);
+#else
+        arow[t] = row;
+#endif
+    }
+
+    float acc[MT];
+    [[unroll]] for (int t = 0; t < MT; t++) acc[t] = 0.0;
+
+    for (uint b = sub; b < pc.nb; b += uint(LPR)) {
+        uint wi = ((wrow0 + n) * pc.nb + b) * BLOCK_W4;
+        uvec4 wa = w[wi];
+        uvec4 wb = w[wi + 1u];
+        float scale = float(sc[(wrow0 + n) * pc.nb + b]);
+        [[unroll]] for (int t = 0; t < MT; t++) {
+            uint xb = (arow[t] * pc.nb + b) * BLOCK_X4;
+#if defined(FMT_Q8)
+            ivec4 x0 = xq[xb];
+            ivec4 x1 = xq[xb + 1u];
+            int s = dotPacked4x8AccSatEXT(int(wa.x), x0.x, 0);
+            s = dotPacked4x8AccSatEXT(int(wa.y), x0.y, s);
+            s = dotPacked4x8AccSatEXT(int(wa.z), x0.z, s);
+            s = dotPacked4x8AccSatEXT(int(wa.w), x0.w, s);
+            s = dotPacked4x8AccSatEXT(int(wb.x), x1.x, s);
+            s = dotPacked4x8AccSatEXT(int(wb.y), x1.y, s);
+            s = dotPacked4x8AccSatEXT(int(wb.z), x1.z, s);
+            s = dotPacked4x8AccSatEXT(int(wb.w), x1.w, s);
+            acc[t] += float(s) * scale;
+#else
+            // 128 values: 8 weight words, each word holds four planes of four codes.
+            int s = 0;
+            uint wd[8] = uint[8](wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w);
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                ivec4 xv = xq[xb + i];
+                uint u = wd[i];
+                s = dotPacked4x8AccSatEXT(int(u & 0x03030303u), xv.x, s);
+                s = dotPacked4x8AccSatEXT(int((u >> 2) & 0x03030303u), xv.y, s);
+                s = dotPacked4x8AccSatEXT(int((u >> 4) & 0x03030303u), xv.z, s);
+                s = dotPacked4x8AccSatEXT(int((u >> 6) & 0x03030303u), xv.w, s);
+            }
+            s -= xsum[arow[t] * pc.nb + b];
+            acc[t] += float(s) * scale;
+#endif
+        }
+    }
+
+    [[unroll]] for (int t = 0; t < MT; t++) {
+        float s = subgroupClusteredAdd(acc[t], uint(LPR));
+        if (sub == 0u && nn < pc.N && uint(t) < nrows) {
+            uint row = m0 + uint(t);
+            float v = s * xs[arow[t]];
+#ifdef EPI_RES
+            v += res[row * pc.ldy + nn];
+#endif
+#ifdef EPI_RW
+            v *= rw[row];
+#endif
+            y[row * pc.ldy + nn] = v;
+        }
+    }
+}

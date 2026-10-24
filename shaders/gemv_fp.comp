@@ -1,0 +1,128 @@
+#version 450
+// Y[M,N] = X[M,K] * W[N,K]^T for small M (decode and short prefill).
+// One workgroup of 64 lanes handles NR rows of W and MT tokens. Every lane
+// strides over K with vec4 loads; weights are read once for all MT tokens.
+// WF16: fp16 weights. EPI_RES: add res[m,n] to the output.
+// GROUPED: grid y walks tiles[]; each tile is (expert, first row, rows <= MT).
+//          W is offset by expert * N rows. This is the batch-1 and small-batch
+//          path of the segmented MoE GEMM: only listed experts are read.
+// AGATHER: X row is rowmap[row]. ASWIGLU: X value is silu(gate) * up, read from
+//          a [gate | up] row. EPI_RW: scale each output row by rw[row].
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+#ifndef MT
+#define MT 1
+#endif
+#ifndef NR
+#define NR 2
+#endif
+
+layout(local_size_x = 64) in;
+
+#ifdef WF16
+layout(std430, binding = 0) readonly buffer W { f16vec4 w[]; };
+#else
+layout(std430, binding = 0) readonly buffer W { vec4 w[]; };
+#endif
+layout(std430, binding = 1) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+#ifdef GROUPED
+layout(std430, binding = 3) readonly buffer Rm { int rowmap[]; };
+layout(std430, binding = 4) readonly buffer Tl { ivec4 tiles[]; };
+layout(std430, binding = 5) readonly buffer Rw { float rw[]; };
+layout(push_constant) uniform P {
+    uint N;      // output rows
+    uint M;      // unused
+    uint k4;     // padded K / 4, row pitch of W in vec4
+    uint ldy;    // row pitch of Y in floats
+    uint lda4;   // row pitch of X in vec4
+    uint up_off4;  // ASWIGLU: offset of the up half in vec4
+} pc;
+#else
+layout(std430, binding = 3) readonly buffer R { float res[]; };
+layout(push_constant) uniform P {
+    uint N;    // output rows
+    uint M;    // tokens
+    uint k4;   // padded K / 4, also the row pitch of W and X in vec4
+    uint ldy;  // row pitch of Y and res in floats
+} pc;
+#endif
+
+shared float red[2][NR * MT];
+
+void main()
+{
+    uint lane = gl_LocalInvocationID.x;
+    uint n0 = gl_WorkGroupID.x * uint(NR);
+    uint m0, nrows, wbase4;
+#ifdef GROUPED
+    ivec4 tl = tiles[gl_WorkGroupID.y];
+    m0 = uint(tl.y);
+    nrows = uint(tl.z);
+    wbase4 = uint(tl.x) * pc.N * pc.k4;
+    uint lda4 = pc.lda4;
+#else
+    m0 = gl_WorkGroupID.y * uint(MT);
+    nrows = min(uint(MT), pc.M - m0);
+    wbase4 = 0u;
+    uint lda4 = pc.k4;
+#endif
+
+    uint arow[MT];
+    [[unroll]] for (int t = 0; t < MT; t++) {
+        uint row = m0 + min(uint(t), nrows - 1u);
+#ifdef AGATHER
+        arow[t] = uint(rowmap[row]);
+#else
+        arow[t] = row;
+#endif
+    }
+
+    float acc[NR][MT];
+    [[unroll]] for (int r = 0; r < NR; r++)
+        [[unroll]] for (int t = 0; t < MT; t++) acc[r][t] = 0.0;
+
+    for (uint kk = lane; kk < pc.k4; kk += 64u) {
+        vec4 xv[MT];
+        [[unroll]] for (int t = 0; t < MT; t++) {
+#ifdef ASWIGLU
+            vec4 g = x[arow[t] * lda4 + kk];
+            vec4 u = x[arow[t] * lda4 + pc.up_off4 + kk];
+            xv[t] = vec4(silu(g.x), silu(g.y), silu(g.z), silu(g.w)) * u;
+#else
+            xv[t] = x[arow[t] * lda4 + kk];
+#endif
+        }
+        [[unroll]] for (int r = 0; r < NR; r++) {
+            uint n = min(n0 + uint(r), pc.N - 1u);
+            vec4 wv = vec4(w[wbase4 + n * pc.k4 + kk]);
+            [[unroll]] for (int t = 0; t < MT; t++) acc[r][t] += dot(wv, xv[t]);
+        }
+    }
+
+    [[unroll]] for (int r = 0; r < NR; r++) {
+        [[unroll]] for (int t = 0; t < MT; t++) {
+            float s = subgroupAdd(acc[r][t]);
+            if (subgroupElect()) red[gl_SubgroupID][r * MT + t] = s;
+        }
+    }
+    barrier();
+    if (lane < uint(NR * MT)) {
+        uint r = lane / uint(MT);
+        uint t = lane % uint(MT);
+        float s = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; g++) s += red[g][lane];
+        uint n = n0 + r;
+        if (n < pc.N && t < nrows) {
+            uint row = m0 + t;
+#ifdef EPI_RES
+            s += res[row * pc.ldy + n];
+#endif
+#ifdef EPI_RW
+            s *= rw[row];
+#endif
+            y[row * pc.ldy + n] = s;
+        }
+    }
+}
