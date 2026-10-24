@@ -18,7 +18,7 @@ from __future__ import annotations
 import numpy as np
 
 from . import pack as pk
-from .host import Ctx, push
+from .host import Ctx, check_kv_len, push
 from .kernels import F16, F32, QUANT_FORMATS, Q8, T2, Dense, ceil_div, kpad
 
 EPS = 1e-5
@@ -28,6 +28,7 @@ class DecodeNet:
     def __init__(self, ctx: Ctx, fmt: str, layers: int = 6, hidden: int = 256, heads: int = 8,
                  ffn: int = 683, vocab: int = 8192, kv_len: int = 128, seed: int = 7,
                  cfg: dict | None = None):
+        check_kv_len(kv_len)
         self.ctx, self.fmt, self.layers = ctx, fmt, layers
         self.hidden, self.heads, self.ffn, self.vocab, self.kv_len = hidden, heads, ffn, vocab, kv_len
         assert hidden == heads * 32

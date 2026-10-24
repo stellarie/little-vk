@@ -5,10 +5,8 @@ next to its numbers.
 """
 from __future__ import annotations
 
-import csv
 import json
 import os
-import subprocess
 import threading
 import time
 from pathlib import Path
@@ -71,64 +69,73 @@ class CpuMeter:
         return self.cpu / self.wall if self.wall else 0.0
 
 
+def _drm_engine_ns(pid: int) -> dict[tuple[str, str], int]:
+    """Busy nanoseconds per (DRM client, engine) from /proc/<pid>/fdinfo."""
+    out: dict[tuple[str, str], int] = {}
+    try:
+        names = os.listdir(f"/proc/{pid}/fdinfo")
+    except OSError:
+        return out
+    for name in names:
+        try:
+            lines = Path(f"/proc/{pid}/fdinfo/{name}").read_text().splitlines()
+        except OSError:
+            continue
+        fields = dict(ln.split(":", 1) for ln in lines if ":" in ln)
+        client = fields.get("drm-client-id")
+        if client is None:
+            continue
+        for key, val in fields.items():
+            if key.startswith("drm-engine-") and not key.startswith("drm-engine-capacity-"):
+                try:
+                    out[(client.strip(), key[len("drm-engine-"):])] = int(val.split()[0])
+                except (ValueError, IndexError):
+                    pass
+    return out
+
+
 class GpuSampler:
-    """Sample GPU engine utilization of one process with typeperf, once per second."""
+    """Sample GPU engine utilization of one process from DRM fdinfo, once per second.
+
+    The amdgpu driver reports busy nanoseconds per engine for every DRM client
+    that a process holds open. The process must hold its GPU context already.
+    """
 
     def __init__(self, pid: int | None = None):
         self.pid = pid or os.getpid()
-        self.rows: list[list[str]] = []
-        self.header: list[str] | None = None
-        self.proc = None
+        self.samples: list[float] = []
+        self.stop_event = threading.Event()
         self.thread = None
 
     def start(self):
-        path = rf"\GPU Engine(pid_{self.pid}_*)\Utilization Percentage"
-        try:
-            self.proc = subprocess.Popen(["typeperf", path, "-si", "1"], stdout=subprocess.PIPE,
-                                         stderr=subprocess.DEVNULL, text=True)
-        except OSError:
-            self.proc = None
-            return self
-        self.thread = threading.Thread(target=self._read, daemon=True)
+        self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
-        time.sleep(1.2)
         return self
 
-    def _read(self):
-        for row in csv.reader(self.proc.stdout):
-            if not row:
-                continue
-            if self.header is None:
-                self.header = row
-            else:
-                self.rows.append(row)
+    def _run(self):
+        prev = _drm_engine_ns(self.pid)
+        t_prev = time.perf_counter()
+        while not self.stop_event.wait(1.0):
+            cur = _drm_engine_ns(self.pid)
+            now = time.perf_counter()
+            dt_ns = (now - t_prev) * 1e9
+            eng: dict[str, float] = {}
+            for (client, engine), ns in cur.items():
+                if (client, engine) in prev:
+                    eng[engine] = eng.get(engine, 0.0) + 100.0 * (ns - prev[(client, engine)]) / dt_ns
+            if eng:
+                self.samples.append(max(eng.values()))
+            prev, t_prev = cur, now
 
     def stop(self) -> dict:
-        if self.proc is None:
+        """Mean of the busiest engine per sample."""
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join(timeout=3)
+        if not self.samples:
             return {"gpu_busy_pct": None, "samples": 0}
-        self.proc.terminate()
-        try:
-            self.proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-        self.thread.join(timeout=2)
-        self.proc.stdout.close()
-        if not self.header or not self.rows:
-            return {"gpu_busy_pct": None, "samples": 0}
-        # Busiest engine type per sample (3D, compute, copy), then the mean over samples.
-        per_sample = []
-        for row in self.rows:
-            eng: dict[str, float] = {}
-            for i, name in enumerate(self.header[1:], start=1):
-                try:
-                    val = float(row[i])
-                except (ValueError, IndexError):
-                    continue
-                key = name.split("engtype_")[-1].split(")")[0]
-                eng[key] = eng.get(key, 0.0) + val
-            per_sample.append(max(eng.values()) if eng else 0.0)
-        return {"gpu_busy_pct": float(np.mean(per_sample)), "samples": len(per_sample),
-                "peak_pct": float(np.max(per_sample))}
+        return {"gpu_busy_pct": float(np.mean(self.samples)), "samples": len(self.samples),
+                "peak_pct": float(np.max(self.samples))}
 
 
 def write_json(path: str | Path, obj) -> None:

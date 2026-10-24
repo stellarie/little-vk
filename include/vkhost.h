@@ -11,11 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifdef _WIN32
-#define VKH_API __declspec(dllexport)
-#else
-#define VKH_API
-#endif
+#define VKH_API __attribute__((visibility("default")))
 
 #ifdef __cplusplus
 extern "C" {
@@ -84,7 +80,8 @@ VKH_API int vkh_buf_read(vkh_ctx *ctx, vkh_buf *buf, uint64_t off, void *dst, ui
 VKH_API int vkh_buf_fill(vkh_ctx *ctx, vkh_buf *buf, uint64_t off, uint64_t bytes, uint32_t value);
 
 /* spv is a SPIR-V binary. Bindings 0..n_bufs-1 are storage buffers.
- * required_subgroup 0 keeps the driver default, else 32 or 64. */
+ * required_subgroup 0 keeps the driver default. Else it must be a power of two
+ * inside the device subgroup size range, or creation fails with an error. */
 VKH_API vkh_pipe *vkh_pipe_create(vkh_ctx *ctx, const void *spv, size_t spv_bytes, int n_bufs,
                                   int push_bytes, int required_subgroup);
 VKH_API void vkh_pipe_destroy(vkh_ctx *ctx, vkh_pipe *pipe);
@@ -129,7 +126,6 @@ VKH_API int vkh_bench_submit_list(vkh_ctx *ctx, vkh_cmd *const *cmds, int n_cmds
 
 VKH_API double vkh_now_s(void);
 VKH_API double vkh_process_cpu_s(void);
-VKH_API double vkh_tsc_hz(void);
 
 #ifdef __cplusplus
 }

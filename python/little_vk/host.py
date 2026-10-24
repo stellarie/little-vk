@@ -1,6 +1,6 @@
-"""Thin ctypes layer over liblittle_vk.dll.
+"""Thin ctypes layer over liblittle_vk.so.
 
-Hot loops (launch-cost probes) run inside the DLL so Python call overhead stays
+Hot loops (launch-cost probes) run inside the library so Python call overhead stays
 out of the numbers. Everything else records and submits from Python.
 """
 from __future__ import annotations
@@ -22,6 +22,26 @@ def build_dir() -> Path:
 
 class VkError(RuntimeError):
     pass
+
+
+# attn_decode keeps scores in shared float sc[512].
+ATTN_MAX_KV = 512
+
+# Shaders whose shared arrays assume 32 or more lanes per subgroup. The
+# argmax reduction holds one slot per subgroup of its 1024 invocations (32 slots).
+MIN_SUBGROUP = {"attn_decode": 32, "argmax": 32}
+
+
+def check_kv_len(length: int) -> int:
+    """attn_decode reads sc[l] for l < L, so L outside 1..ATTN_MAX_KV reads or writes out of bounds."""
+    if not 1 <= int(length) <= ATTN_MAX_KV:
+        raise ValueError(f"attn_decode KV length {length} outside 1..{ATTN_MAX_KV}")
+    return int(length)
+
+
+def _check_push(pipe: "Pipe", push: bytes | None) -> None:
+    if pipe.name == "attn_decode" and push:
+        check_kv_len(struct.unpack_from("<I", push, 0)[0])
 
 
 class _Info(C.Structure):
@@ -52,7 +72,7 @@ def _load():
     global _lib
     if _lib is not None:
         return _lib
-    path = build_dir() / "liblittle_vk.dll"
+    path = build_dir() / "liblittle_vk.so"
     if not path.exists():
         raise VkError(f"{path} missing: run cmake --build vulkan/build")
     lib = C.CDLL(str(path))
@@ -94,7 +114,6 @@ def _load():
     sig("vkh_bench_submit_list", i32, vp, C.POINTER(vp), i32, i32, i32, pdbl, pdbl)
     sig("vkh_now_s", dbl)
     sig("vkh_process_cpu_s", dbl)
-    sig("vkh_tsc_hz", dbl)
     _lib = lib
     return lib
 
@@ -161,7 +180,7 @@ class Pipe:
     def __init__(self, ctx: "Ctx", name: str, subgroup: int = 0):
         meta = MANIFEST[name]
         spv = (build_dir() / "shaders" / f"{name}.spv").read_bytes()
-        self.ctx, self.name = ctx, name
+        self.ctx, self.name, self.subgroup = ctx, name, subgroup
         self.n_bufs, self.push_bytes = meta["n_bufs"], meta["push"]
         buf = C.create_string_buffer(spv, len(spv))
         lib = ctx.lib
@@ -201,6 +220,7 @@ class Cmd:
         arr, off = _bufs_arg(pipe, bufs, offsets)
         if len(push or b"") != pipe.push_bytes:
             raise VkError(f"{pipe.name}: push is {len(push or b'')} bytes, expected {pipe.push_bytes}")
+        _check_push(pipe, push)
         pb = C.create_string_buffer(push, len(push)) if push else None
         gx, gy, gz = (list(grid) + [1, 1])[:3]
         if self.ctx.lib.vkh_cmd_dispatch(self.ptr, pipe.ptr, arr, off, pb, gx, gy, gz):
@@ -212,6 +232,7 @@ class Cmd:
         arr, off = _bufs_arg(pipe, bufs, offsets)
         if len(push or b"") != pipe.push_bytes:
             raise VkError(f"{pipe.name}: push is {len(push or b'')} bytes, expected {pipe.push_bytes}")
+        _check_push(pipe, push)
         pb = C.create_string_buffer(push, len(push)) if push else None
         gx, gy, gz = (list(grid) + [1, 1])[:3]
         if self.ctx.lib.vkh_cmd_dispatch_n(self.ptr, pipe.ptr, arr, off, pb, gx, gy, gz,
@@ -284,6 +305,12 @@ class Ctx:
         return b
 
     def pipe(self, name: str, subgroup: int = 0) -> Pipe:
+        floor = MIN_SUBGROUP.get(name, 0)
+        if floor:
+            if subgroup and subgroup < floor:
+                raise VkError(f"{name} needs subgroup size >= {floor}, got {subgroup}")
+            # Never keep the driver default: it may be smaller than the shader assumes.
+            subgroup = subgroup or max(floor, self.info["min_subgroup_size"])
         key = (name, subgroup)
         if key not in self._pipes:
             self._pipes[key] = Pipe(self, name, subgroup)
@@ -343,7 +370,7 @@ class Ctx:
         return self.lib.vkh_now_s()
 
     def cpu_now(self) -> float:
-        """Process CPU seconds from cycle counters (exact, unlike tick-based times)."""
+        """Process CPU seconds from CLOCK_PROCESS_CPUTIME_ID (nanosecond clock, not tick-based)."""
         return self.lib.vkh_process_cpu_s()
 
     def close(self) -> None:

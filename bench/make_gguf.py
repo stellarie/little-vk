@@ -9,6 +9,7 @@ Weights are random, so these files measure speed and nothing else.
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -17,7 +18,8 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = ROOT / "results" / "models"
-QUANTIZE = ROOT / "third_party" / "llama-cpu" / "llama-quantize.exe"
+LLAMA_BIN = ROOT / "third_party" / "llama.cpp" / "build-cpu" / "bin"
+QUANTIZE = Path(os.environ.get("LLAMA_QUANTIZE", LLAMA_BIN / "llama-quantize"))
 
 HIDDEN, HEADS, HEAD_DIM, KV_HEADS, FFN, VOCAB, LAYERS, CTX = 256, 8, 32, 1, 768, 8192, 6, 512
 TYPES = ["Q8_0", "Q4_K_M", "TQ2_0"]

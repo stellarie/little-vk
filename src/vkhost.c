@@ -1,15 +1,15 @@
+#define _GNU_SOURCE
 #include "vkhost.h"
-
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
 
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
+#include <dlfcn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static _Thread_local char g_err[512];
 
@@ -99,7 +99,7 @@ struct vkh_pipe {
 };
 
 struct vkh_ctx {
-    HMODULE lib;
+    void *lib;
     PFN_vkGetInstanceProcAddr gipa;
     PFN_vkCreateInstance create_instance;
     PFN_vkEnumerateInstanceExtensionProperties enum_inst_ext;
@@ -116,6 +116,7 @@ struct vkh_ctx {
     vkh_info info;
     PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR coop_fn;
     uint32_t ts_bits;
+    int sg_control;
 #define X(n) PFN_##n n;
     INSTANCE_FNS(X)
     DEVICE_FNS(X)
@@ -142,40 +143,18 @@ struct vkh_cmd {
 
 double vkh_now_s(void)
 {
-    static LARGE_INTEGER freq;
-    LARGE_INTEGER t;
-    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&t);
-    return (double)t.QuadPart / (double)freq.QuadPart;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-/* GetProcessTimes only moves once per scheduler tick (15.6 ms), too coarse for
- * per-submit costs. Process cycle time is exact. Cycles count at the invariant
- * TSC rate, which is calibrated once against the wall clock. */
-static double tsc_per_s(void)
-{
-    static double rate;
-    if (rate == 0.0) {
-        ULONG64 c0, c1;
-        HANDLE th = GetCurrentThread();
-        QueryThreadCycleTime(th, &c0);
-        double t0 = vkh_now_s();
-        while (vkh_now_s() - t0 < 0.05) {
-        }
-        QueryThreadCycleTime(th, &c1);
-        rate = (double)(c1 - c0) / (vkh_now_s() - t0);
-    }
-    return rate;
-}
-
+/* Process time, not thread time: driver submit threads count as launch cost. */
 double vkh_process_cpu_s(void)
 {
-    ULONG64 cyc = 0;
-    if (!QueryProcessCycleTime(GetCurrentProcess(), &cyc)) return 0.0;
-    return (double)cyc / tsc_per_s();
+    struct timespec ts;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return 0.0;
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
-
-double vkh_tsc_hz(void) { return tsc_per_s(); }
 
 static int has_ext(const VkExtensionProperties *p, uint32_t n, const char *name)
 {
@@ -194,16 +173,16 @@ vkh_ctx *vkh_create(int device_index, int queue_mode, int layers_off)
         return NULL;
     }
     if (layers_off) {
-        SetEnvironmentVariableA("VK_LOADER_LAYERS_DISABLE", "~implicit~");
-        SetEnvironmentVariableA("DISABLE_VULKAN_OBS_CAPTURE", "1");
+        setenv("VK_LOADER_LAYERS_DISABLE", "~implicit~", 1);
+        setenv("DISABLE_VULKAN_OBS_CAPTURE", "1", 1);
     }
-    c->lib = LoadLibraryA("vulkan-1.dll");
+    c->lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!c->lib) {
-        set_err("vulkan-1.dll not found");
+        set_err("libvulkan.so.1 not found: %s", dlerror());
         free(c);
         return NULL;
     }
-    *(void **)&c->gipa = (void *)GetProcAddress(c->lib, "vkGetInstanceProcAddr");
+    *(void **)&c->gipa = dlsym(c->lib, "vkGetInstanceProcAddr");
     if (!c->gipa) {
         set_err("vkGetInstanceProcAddr missing");
         destroy_ctx_partial(c);
@@ -409,6 +388,7 @@ vkh_ctx *vkh_create(int device_index, int queue_mode, int layers_off)
     in->timestamp_period_ns = (double)p2.properties.limits.timestampPeriod;
     in->queue_family = c->qfam;
     in->queue_family_count = nq;
+    c->sg_control = f13.subgroupSizeControl && (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
     in->has_int_dot = f13.shaderIntegerDotProduct;
     in->dot4_accelerated = p13.integerDotProduct4x8BitPackedSignedAccelerated;
     in->has_fp16 = f12.shaderFloat16;
@@ -451,7 +431,7 @@ static void destroy_ctx_partial(vkh_ctx *c)
         c->vkDestroyDevice(c->dev, NULL);
     }
     if (c->inst && c->vkDestroyInstance) c->vkDestroyInstance(c->inst, NULL);
-    if (c->lib) FreeLibrary(c->lib);
+    if (c->lib) dlclose(c->lib);
     free(c);
 }
 
@@ -689,7 +669,27 @@ vkh_pipe *vkh_pipe_create(vkh_ctx *c, const void *spv, size_t spv_bytes, int n_b
         set_err("bad pipeline binding counts");
         return NULL;
     }
+    if (required_subgroup) {
+        uint32_t rs = (uint32_t)required_subgroup;
+        if (required_subgroup < 0 || (rs & (rs - 1)) != 0) {
+            set_err("required subgroup size %d is not a power of two", required_subgroup);
+            return NULL;
+        }
+        if (!c->sg_control) {
+            set_err("device cannot set the compute subgroup size");
+            return NULL;
+        }
+        if (rs < c->info.min_subgroup_size || rs > c->info.max_subgroup_size) {
+            set_err("required subgroup size %u outside device range %u..%u", rs, c->info.min_subgroup_size,
+                    c->info.max_subgroup_size);
+            return NULL;
+        }
+    }
     vkh_pipe *p = calloc(1, sizeof *p);
+    if (!p) {
+        set_err("out of memory");
+        return NULL;
+    }
     p->n_bufs = n_bufs;
     p->push_bytes = push_bytes;
     VkShaderModuleCreateInfo smi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -760,6 +760,10 @@ void vkh_pipe_destroy(vkh_ctx *c, vkh_pipe *p)
 vkh_cmd *vkh_cmd_create(vkh_ctx *c)
 {
     vkh_cmd *m = calloc(1, sizeof *m);
+    if (!m) {
+        set_err("out of memory");
+        return NULL;
+    }
     m->ctx = c;
     VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cai.commandPool = c->pool;
@@ -775,6 +779,7 @@ vkh_cmd *vkh_cmd_create(vkh_ctx *c)
     qi.queryCount = 2;
     if (c->vkCreateQueryPool(c->dev, &qi, NULL, &m->qp) != VK_SUCCESS) {
         set_err("vkCreateQueryPool failed");
+        c->vkFreeCommandBuffers(c->dev, c->pool, 1, &m->cb);
         free(m);
         return NULL;
     }

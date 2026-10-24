@@ -94,7 +94,7 @@ def tune_dense(ctx: Ctx, op: Dense) -> tuple[str, int, list]:
 def start_sampler(ctx: Ctx) -> GpuSampler:
     """Start the GPU engine sampler once this process owns a GPU context.
 
-    typeperf only lists counter instances that already exist, so the context
+    DRM fdinfo lists only the clients a process has open, so the context
     must be created and used before sampling starts.
     """
     with ctx.scope():
