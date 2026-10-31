@@ -1,15 +1,13 @@
-#define _GNU_SOURCE
 #include "vkhost.h"
+#include "platform.h"
 
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
-#include <dlfcn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 static _Thread_local char g_err[512];
 
@@ -141,21 +139,6 @@ struct vkh_cmd {
         }                                                                                   \
     } while (0)
 
-double vkh_now_s(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
-
-/* Process time, not thread time: driver submit threads count as launch cost. */
-double vkh_process_cpu_s(void)
-{
-    struct timespec ts;
-    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return 0.0;
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
-
 static int has_ext(const VkExtensionProperties *p, uint32_t n, const char *name)
 {
     for (uint32_t i = 0; i < n; i++)
@@ -173,16 +156,17 @@ vkh_ctx *vkh_create(int device_index, int queue_mode, int layers_off)
         return NULL;
     }
     if (layers_off) {
-        setenv("VK_LOADER_LAYERS_DISABLE", "~implicit~", 1);
-        setenv("DISABLE_VULKAN_OBS_CAPTURE", "1", 1);
+        vkh_os_setenv("VK_LOADER_LAYERS_DISABLE", "~implicit~");
+        vkh_os_setenv("DISABLE_VULKAN_OBS_CAPTURE", "1");
     }
-    c->lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    char open_err[512];
+    c->lib = vkh_os_vulkan_open(open_err, sizeof open_err);
     if (!c->lib) {
-        set_err("libvulkan.so.1 not found: %s", dlerror());
+        set_err("%s", open_err);
         free(c);
         return NULL;
     }
-    *(void **)&c->gipa = dlsym(c->lib, "vkGetInstanceProcAddr");
+    *(void **)&c->gipa = vkh_os_vulkan_sym(c->lib, "vkGetInstanceProcAddr");
     if (!c->gipa) {
         set_err("vkGetInstanceProcAddr missing");
         destroy_ctx_partial(c);
@@ -431,7 +415,7 @@ static void destroy_ctx_partial(vkh_ctx *c)
         c->vkDestroyDevice(c->dev, NULL);
     }
     if (c->inst && c->vkDestroyInstance) c->vkDestroyInstance(c->inst, NULL);
-    if (c->lib) dlclose(c->lib);
+    if (c->lib) vkh_os_vulkan_close(c->lib);
     free(c);
 }
 

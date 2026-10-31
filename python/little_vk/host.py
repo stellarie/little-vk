@@ -1,4 +1,4 @@
-"""Thin ctypes layer over liblittle_vk.so.
+"""Thin ctypes layer over liblittle_vk (.dll on Windows, .so elsewhere).
 
 Hot loops (launch-cost probes) run inside the library so Python call overhead stays
 out of the numbers. Everything else records and submits from Python.
@@ -8,6 +8,7 @@ from __future__ import annotations
 import ctypes as C
 import os
 import struct
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -18,6 +19,10 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def build_dir() -> Path:
     return Path(os.environ.get("LITTLE_VK_BUILD", ROOT / "build"))
+
+
+def lib_name() -> str:
+    return "liblittle_vk.dll" if sys.platform == "win32" else "liblittle_vk.so"
 
 
 class VkError(RuntimeError):
@@ -72,7 +77,7 @@ def _load():
     global _lib
     if _lib is not None:
         return _lib
-    path = build_dir() / "liblittle_vk.so"
+    path = build_dir() / lib_name()
     if not path.exists():
         raise VkError(f"{path} missing: run cmake --build vulkan/build")
     lib = C.CDLL(str(path))
@@ -370,7 +375,11 @@ class Ctx:
         return self.lib.vkh_now_s()
 
     def cpu_now(self) -> float:
-        """Process CPU seconds from CLOCK_PROCESS_CPUTIME_ID (nanosecond clock, not tick-based)."""
+        """Process CPU seconds from a fine clock, not scheduler ticks.
+
+        Linux reads CLOCK_PROCESS_CPUTIME_ID. Windows converts process cycle time
+        at the calibrated TSC rate.
+        """
         return self.lib.vkh_process_cpu_s()
 
     def close(self) -> None:

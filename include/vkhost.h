@@ -11,7 +11,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef _WIN32
+#define VKH_API __declspec(dllexport)
+#else
 #define VKH_API __attribute__((visibility("default")))
+#endif
 
 #ifdef __cplusplus
 extern "C" {
