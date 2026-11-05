@@ -36,6 +36,12 @@ MUTATIONS = [
     ("argmax tie", "argmax.comp", "shi[i] < gi", "shi[i] > gi", "vulkan/tests/test_glue.py -k argmax"),
     ("dot operand sign", "gemm_q8.comp", "dotPacked4x8AccSatEXT(xr[i][0].x, w0.x, 0)",
      "dotPacked4x8AccSatEXT(xr[i][0].x, w0.x ^ 0x80, 0)", "vulkan/tests/test_dense.py -k 'q8_no_saturation'"),
+    ("bw dx operand transpose", "gemm_bw.comp", "As[rq * 4u + 1u][m >> 2][m & 3u] = v.y;",
+     "As[rq * 4u + 1u][m >> 2][m & 3u] = v.x;", "vulkan/tests/test_backward.py -k 'odd_shapes or tile'"),
+    ("bw dw operand transpose", "gemm_bw.comp", "As[rr][q] = v;", "As[rr][q] = v.yxzw;",
+     "vulkan/tests/test_backward.py -k 'odd_shapes or tile'"),
+    ("bw dw tail row", "gemm_bw.comp", "if (m < pc.L && n4 < pc.lda4)", "if (m + 1u < pc.L && n4 < pc.lda4)",
+     "vulkan/tests/test_backward.py -k 'odd_shapes or tile'"),
 ]
 
 
