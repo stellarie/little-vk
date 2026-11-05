@@ -1,12 +1,17 @@
 """Timing statistics, machine-load snapshots, and GPU engine sampling.
 
+GpuSampler is the Windows typeperf sampler or the Linux DRM fdinfo sampler.
+
 Other workers share this CPU, so every benchmark records the machine load
 next to its numbers.
 """
 from __future__ import annotations
 
+import csv
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -94,7 +99,7 @@ def _drm_engine_ns(pid: int) -> dict[tuple[str, str], int]:
     return out
 
 
-class GpuSampler:
+class DrmGpuSampler:
     """Sample GPU engine utilization of one process from DRM fdinfo, once per second.
 
     The amdgpu driver reports busy nanoseconds per engine for every DRM client
@@ -136,6 +141,82 @@ class GpuSampler:
             return {"gpu_busy_pct": None, "samples": 0}
         return {"gpu_busy_pct": float(np.mean(self.samples)), "samples": len(self.samples),
                 "peak_pct": float(np.max(self.samples))}
+
+
+class TypeperfGpuSampler:
+    """Sample GPU engine utilization of one process with typeperf, once per second.
+
+    typeperf only lists counter instances that already exist, so the process
+    must hold its GPU context already.
+    """
+
+    def __init__(self, pid: int | None = None):
+        self.pid = pid or os.getpid()
+        self.rows: list[list[str]] = []
+        self.header: list[str] | None = None
+        self.proc = None
+        self.thread = None
+
+    def start(self):
+        path = rf"\GPU Engine(pid_{self.pid}_*)\Utilization Percentage"
+        try:
+            self.proc = subprocess.Popen(["typeperf", path, "-si", "1"], stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, text=True)
+        except OSError:
+            self.proc = None
+            return self
+        self.thread = threading.Thread(target=self._read, daemon=True)
+        self.thread.start()
+        time.sleep(1.2)
+        return self
+
+    def _read(self):
+        for row in csv.reader(self.proc.stdout):
+            if not row:
+                continue
+            if self.header is None:
+                self.header = row
+            else:
+                self.rows.append(row)
+
+    def stop(self) -> dict:
+        if self.proc is None:
+            return {"gpu_busy_pct": None, "samples": 0}
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        self.thread.join(timeout=2)
+        self.proc.stdout.close()
+        return summarize_typeperf(self.header, self.rows)
+
+
+def summarize_typeperf(header: list[str] | None, rows: list[list[str]]) -> dict:
+    """Mean of the busiest engine type per sample. Column 0 is the timestamp."""
+    if not header or not rows:
+        return {"gpu_busy_pct": None, "samples": 0}
+    # Busiest engine type per sample (3D, compute, copy), then the mean over samples.
+    per_sample = []
+    for row in rows:
+        eng: dict[str, float] = {}
+        for i, name in enumerate(header[1:], start=1):
+            try:
+                val = float(row[i])
+            except (ValueError, IndexError):
+                continue
+            key = name.split("engtype_")[-1].split(")")[0]
+            eng[key] = eng.get(key, 0.0) + val
+        per_sample.append(max(eng.values()) if eng else 0.0)
+    return {"gpu_busy_pct": float(np.mean(per_sample)), "samples": len(per_sample),
+            "peak_pct": float(np.max(per_sample))}
+
+
+def sampler_class(platform: str) -> type:
+    return TypeperfGpuSampler if platform == "win32" else DrmGpuSampler
+
+
+GpuSampler = sampler_class(sys.platform)
 
 
 def write_json(path: str | Path, obj) -> None:

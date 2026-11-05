@@ -5,17 +5,18 @@ Per configuration:
   tokens/s  mean and stddev from llama-bench over 5 repetitions
   cores     process CPU time over wall time for one repetition, found by running
             r=5 and r=1 and subtracting, so model load and warm-up cancel
-  gpu_pct   busiest GPU engine of the process, from DRM fdinfo, on a longer run (Vulkan only)
+  gpu_pct   busiest GPU engine of the process, from typeperf on Windows or DRM fdinfo on Linux,
+            on a longer run (Vulkan only)
 
     uv run --project vulkan python vulkan/bench/llama.py [--quick]
 Writes vulkan/results/llama.json. Build llama.cpp (README) and the models (make_gguf.py) first.
+Windows expects the llama.cpp builds in third_party/llama-cpu and third_party/llama-vulkan.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
-import resource
 import subprocess
 import sys
 import time
@@ -26,17 +27,95 @@ from little_vk.benchlib import GpuSampler, load_snapshot, write_json  # noqa: E4
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = ROOT / "results" / "models"
-LLAMA_SRC = ROOT / "third_party" / "llama.cpp"
-CPU_EXE = Path(os.environ.get("LLAMA_BENCH_CPU", LLAMA_SRC / "build-cpu" / "bin" / "llama-bench"))
-VK_EXE = Path(os.environ.get("LLAMA_BENCH_VULKAN", LLAMA_SRC / "build-vulkan" / "bin" / "llama-bench"))
+if sys.platform == "win32":
+    _CPU_DEFAULT = ROOT / "third_party" / "llama-cpu" / "llama-bench.exe"
+    _VK_DEFAULT = ROOT / "third_party" / "llama-vulkan" / "llama-bench.exe"
+else:
+    LLAMA_SRC = ROOT / "third_party" / "llama.cpp"
+    _CPU_DEFAULT = LLAMA_SRC / "build-cpu" / "bin" / "llama-bench"
+    _VK_DEFAULT = LLAMA_SRC / "build-vulkan" / "bin" / "llama-bench"
+CPU_EXE = Path(os.environ.get("LLAMA_BENCH_CPU", _CPU_DEFAULT))
+VK_EXE = Path(os.environ.get("LLAMA_BENCH_VULKAN", _VK_DEFAULT))
 TYPES = ["F16", "Q8_0", "Q4_K_M", "TQ2_0"]
 TESTS = {"pp512": ["-p", "512", "-n", "0"], "tg128": ["-p", "0", "-n", "128"]}
 
 
 def children_cpu_s() -> float:
     """CPU seconds of all reaped child processes. Runs are sequential, so deltas isolate one child."""
+    import resource
+
     r = resource.getrusage(resource.RUSAGE_CHILDREN)
     return r.ru_utime + r.ru_stime
+
+
+class PosixChildCpu:
+    """CPU time of one child from the reaped-children delta."""
+
+    def begin(self) -> None:
+        self.cpu0 = children_cpu_s()
+
+    def attach(self, proc: subprocess.Popen) -> None:
+        pass
+
+    def seconds(self) -> float:
+        return children_cpu_s() - self.cpu0
+
+
+class WinChildCpu:
+    """CPU time of one child from process cycle counts, not 15.6 ms scheduler ticks.
+
+    Cycles count at the invariant TSC rate, which is calibrated once against the wall clock.
+    """
+
+    _tsc_hz = 0.0
+
+    @classmethod
+    def _kernel32(cls):
+        import ctypes
+
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype = ctypes.c_void_p
+        k.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k.QueryProcessCycleTime.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64)]
+        k.QueryThreadCycleTime.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint64)]
+        k.GetCurrentThread.restype = ctypes.c_void_p
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        return k
+
+    @classmethod
+    def tsc_hz(cls) -> float:
+        if cls._tsc_hz == 0.0:
+            import ctypes
+
+            k = cls._kernel32()
+            th = k.GetCurrentThread()
+            c0, c1 = ctypes.c_uint64(), ctypes.c_uint64()
+            k.QueryThreadCycleTime(th, ctypes.byref(c0))
+            t0 = time.perf_counter()
+            while time.perf_counter() - t0 < 0.05:
+                pass
+            k.QueryThreadCycleTime(th, ctypes.byref(c1))
+            cls._tsc_hz = (c1.value - c0.value) / (time.perf_counter() - t0)
+        return cls._tsc_hz
+
+    def begin(self) -> None:
+        self.k = self._kernel32()
+        self.tsc = self.tsc_hz()
+        self.handle = None
+
+    def attach(self, proc: subprocess.Popen) -> None:
+        self.handle = self.k.OpenProcess(0x1000, 0, proc.pid)
+
+    def seconds(self) -> float:
+        import ctypes
+
+        cyc = ctypes.c_uint64()
+        self.k.QueryProcessCycleTime(self.handle, ctypes.byref(cyc))
+        self.k.CloseHandle(self.handle)
+        return cyc.value / self.tsc
+
+
+ChildCpu = WinChildCpu if sys.platform == "win32" else PosixChildCpu
 
 
 def child_env(vulkan: bool) -> dict:
@@ -52,14 +131,16 @@ def run(exe: Path, model: str, ngl: int, threads: int, test: str, reps: int, vul
         sampler: bool = False) -> dict:
     cmd = [str(exe), "-m", str(MODELS / f"nano-{model}.gguf"), "-ngl", str(ngl), "-t", str(threads),
            *TESTS[test], "-r", str(reps), "-o", "json"]
-    cpu0 = children_cpu_s()
+    meter = ChildCpu()
+    meter.begin()
     t0 = time.perf_counter()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                             env=child_env(vulkan), cwd=str(ROOT))
+    meter.attach(proc)
     gs = GpuSampler(proc.pid).start() if sampler else None
     out, err = proc.communicate()
     wall = time.perf_counter() - t0
-    cpu = children_cpu_s() - cpu0
+    cpu = meter.seconds()
     gpu = gs.stop() if gs else None
     if proc.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd)}\n{err[-1500:]}")

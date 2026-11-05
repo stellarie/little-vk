@@ -18,8 +18,11 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = ROOT / "results" / "models"
-LLAMA_BIN = ROOT / "third_party" / "llama.cpp" / "build-cpu" / "bin"
-QUANTIZE = Path(os.environ.get("LLAMA_QUANTIZE", LLAMA_BIN / "llama-quantize"))
+if sys.platform == "win32":
+    _QUANTIZE_DEFAULT = ROOT / "third_party" / "llama-cpu" / "llama-quantize.exe"
+else:
+    _QUANTIZE_DEFAULT = ROOT / "third_party" / "llama.cpp" / "build-cpu" / "bin" / "llama-quantize"
+QUANTIZE = Path(os.environ.get("LLAMA_QUANTIZE", _QUANTIZE_DEFAULT))
 
 HIDDEN, HEADS, HEAD_DIM, KV_HEADS, FFN, VOCAB, LAYERS, CTX = 256, 8, 32, 1, 768, 8192, 6, 512
 TYPES = ["Q8_0", "Q4_K_M", "TQ2_0"]
