@@ -122,6 +122,20 @@ gemm_t2_b64x64_t4|gemm_t2.comp|9|32|BM=64 BN=64 TM=4
 gemm_t2_b64x64_t8|gemm_t2.comp|9|32|BM=64 BN=64 TM=8
 gemm_t2_b128x64_t8|gemm_t2.comp|9|32|BM=128 BN=64 TM=8
 gemm_t2_b64x128_t8|gemm_t2.comp|9|32|BM=64 BN=128 TM=8
+gemm_bw_dx_b16x64_t4|gemm_bw.comp|3|32|BM=16 BN=64 TM=4 BW_DX=1
+gemm_bw_dx_b32x32_t4|gemm_bw.comp|3|32|BM=32 BN=32 TM=4 BW_DX=1
+gemm_bw_dx_b32x64_t4|gemm_bw.comp|3|32|BM=32 BN=64 TM=4 BW_DX=1
+gemm_bw_dx_b64x64_t4|gemm_bw.comp|3|32|BM=64 BN=64 TM=4 BW_DX=1
+gemm_bw_dx_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DX=1
+gemm_bw_dx_b128x64_t8|gemm_bw.comp|3|32|BM=128 BN=64 TM=8 BW_DX=1
+gemm_bw_dx_b64x128_t8|gemm_bw.comp|3|32|BM=64 BN=128 TM=8 BW_DX=1
+gemm_bw_dw_b16x64_t4|gemm_bw.comp|3|32|BM=16 BN=64 TM=4 BW_DW=1
+gemm_bw_dw_b32x32_t4|gemm_bw.comp|3|32|BM=32 BN=32 TM=4 BW_DW=1
+gemm_bw_dw_b32x64_t4|gemm_bw.comp|3|32|BM=32 BN=64 TM=4 BW_DW=1
+gemm_bw_dw_b64x64_t4|gemm_bw.comp|3|32|BM=64 BN=64 TM=4 BW_DW=1
+gemm_bw_dw_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DW=1
+gemm_bw_dw_b128x64_t8|gemm_bw.comp|3|32|BM=128 BN=64 TM=8 BW_DW=1
+gemm_bw_dw_b64x128_t8|gemm_bw.comp|3|32|BM=64 BN=128 TM=8 BW_DW=1
 moe_g1_f32_b16x64_t4|gemm_fp.comp|6|32|BM=16 BN=64 TM=4 GROUPED=1 AGATHER=1 
 moe_g2_f32_b16x64_t4|gemm_fp.comp|6|32|BM=16 BN=64 TM=4 GROUPED=1 ASWIGLU=1 EPI_RW=1 
 moe_g1_f32_b32x64_t4|gemm_fp.comp|6|32|BM=32 BN=64 TM=4 GROUPED=1 AGATHER=1 

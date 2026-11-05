@@ -1,7 +1,7 @@
 """Training-sized forward GEMMs: M = 4096 tokens (batch 16 x sequence 256, as in probe/).
 
-Only the forward GEMM Y = X W^T is measured. Backward GEMMs use other operand
-layouts and are out of scope for this library (see little-gemm non-goals). A
+Only the forward GEMM Y = X W^T is measured. The backward GEMMs live in
+little_vk.backward, and bench/train_step.py times whole training steps. A
 training step costs about three times the forward GEMM FLOPs, so the table also
 gives the GEMM-only token rate under that rule. That rate is an estimate.
 

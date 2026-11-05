@@ -1,0 +1,124 @@
+#version 450
+// Linear backward GEMMs, fp32. Forward is Y[M,N] = X[M,K] * W[N,K]^T (gemm_fp.comp).
+// BW_DX: dX[M,K] = dY[M,N] * W[N,K]. Output rows M, reduction over N.
+// BW_DW: dW[N,K] = dY[M,N]^T * X[M,K]. Output rows N, reduction over M.
+// Same tiling as gemm_fp.comp: workgroup tile BM x BN, thread tile TM x 4, reduction
+// step BK, both operands staged in shared memory reduction-major. Pitches are in vec4.
+// Loads past the reduction length L read zero, so L needs no padding.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+#ifndef BM
+#define BM 64
+#endif
+#ifndef BN
+#define BN 64
+#endif
+#ifndef TM
+#define TM 4
+#endif
+#ifndef BK
+#define BK 16
+#endif
+#define TN 4
+#define NT ((BM / TM) * (BN / TN))
+#define TM4 (TM / 4)
+
+layout(local_size_x = NT) in;
+
+layout(std430, binding = 0) readonly buffer DY { vec4 dy[]; };
+// BW_DX: W[N,K]. BW_DW: X[M,K].
+layout(std430, binding = 1) readonly buffer B { vec4 b[]; };
+layout(std430, binding = 2) buffer O { float o[]; };
+
+layout(push_constant) uniform P {
+    uint R;     // output rows
+    uint C;     // output columns
+    uint L;     // reduction length
+    uint kloop; // number of BK steps
+    uint lda4;  // row pitch of dY in vec4
+    uint ldb4;  // row pitch of B in vec4
+    uint ldo;   // row pitch of the output in floats
+    uint pad;
+} pc;
+
+shared vec4 As[BK][BM / 4];
+shared vec4 Bs[BK][BN / 4];
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint c0 = gl_WorkGroupID.x * uint(BN);
+    uint row0 = gl_WorkGroupID.y * uint(BM);
+    uint nrows = min(uint(BM), pc.R - row0);
+    uint ty = tid / uint(BN / TN);
+    uint tx = tid % uint(BN / TN);
+
+    vec4 acc[TM][1];
+    [[unroll]] for (int i = 0; i < TM; i++) acc[i][0] = vec4(0.0);
+
+    for (uint ks = 0u; ks < pc.kloop; ks++) {
+        uint r0 = ks * uint(BK);
+#ifdef BW_DX
+        // dY rows are contiguous along the reduction: transpose into As.
+        for (uint i = tid; i < uint(BM * BK / 4); i += uint(NT)) {
+            uint m = i / uint(BK / 4);
+            uint rq = i % uint(BK / 4);
+            uint r = r0 + rq * 4u;
+            vec4 v = vec4(0.0);
+            if (m < nrows && r < pc.L) {
+                v = dy[(row0 + m) * pc.lda4 + (r >> 2)];
+                v = mix(vec4(0.0), v, lessThan(uvec4(r) + uvec4(0u, 1u, 2u, 3u), uvec4(pc.L)));
+            }
+            As[rq * 4u + 0u][m >> 2][m & 3u] = v.x;
+            As[rq * 4u + 1u][m >> 2][m & 3u] = v.y;
+            As[rq * 4u + 2u][m >> 2][m & 3u] = v.z;
+            As[rq * 4u + 3u][m >> 2][m & 3u] = v.w;
+        }
+#else
+        // dY rows run along the output rows: one dY row per reduction step.
+        for (uint i = tid; i < uint(BK * BM / 4); i += uint(NT)) {
+            uint rr = i / uint(BM / 4);
+            uint q = i % uint(BM / 4);
+            uint m = r0 + rr;
+            uint n4 = row0 / 4u + q;
+            vec4 v = vec4(0.0);
+            if (m < pc.L && n4 < pc.lda4) v = dy[m * pc.lda4 + n4];
+            As[rr][q] = v;
+        }
+#endif
+        // W (BW_DX) and X (BW_DW) rows are reduction rows, contiguous along the output columns.
+        for (uint i = tid; i < uint(BK * BN / 4); i += uint(NT)) {
+            uint rr = i / uint(BN / 4);
+            uint q = i % uint(BN / 4);
+            uint r = r0 + rr;
+            uint c4 = c0 / 4u + q;
+            vec4 v = vec4(0.0);
+            if (r < pc.L && c4 < pc.ldb4) v = b[r * pc.ldb4 + c4];
+            Bs[rr][q] = v;
+        }
+        barrier();
+        [[unroll]] for (uint kk = 0u; kk < uint(BK); kk++) {
+            vec4 bv = Bs[kk][tx];
+            [[unroll]] for (int q = 0; q < TM4; q++) {
+                vec4 av = As[kk][ty * uint(TM4) + uint(q)];
+                acc[q * 4 + 0][0] += av.x * bv;
+                acc[q * 4 + 1][0] += av.y * bv;
+                acc[q * 4 + 2][0] += av.z * bv;
+                acc[q * 4 + 3][0] += av.w * bv;
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (int i = 0; i < TM; i++) {
+        uint lr = ty * uint(TM) + uint(i);
+        if (lr < nrows) {
+            uint row = row0 + lr;
+            [[unroll]] for (int j = 0; j < TN; j++) {
+                uint col = c0 + tx * uint(TN) + uint(j);
+                if (col < pc.C) o[row * pc.ldo + col] = acc[i][0][j];
+            }
+        }
+    }
+}

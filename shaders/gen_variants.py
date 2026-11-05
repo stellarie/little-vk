@@ -51,6 +51,11 @@ for fmt in ("f32", "f16"):
 for fmt, src, nb in (("q8", "gemm_q8.comp", 8), ("t2", "gemm_t2.comp", 9)):
     for bm, bn, tm in TILES:
         add(f"gemm_{fmt}_b{bm}x{bn}_t{tm}", src, nb, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}")
+# Linear backward, f32: dX = dY W and dW = dY^T X.
+for mode in ("dx", "dw"):
+    for bm, bn, tm in TILES:
+        add(f"gemm_bw_{mode}_b{bm}x{bn}_t{tm}", "gemm_bw.comp", 3, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}",
+            f"BW_{mode.upper()}=1")
 
 # Segmented (grouped) GEMM for MoE. g1: gather + up/gate GEMM. g2: swiglu input + down GEMM + gate weight.
 MOE_TILES = [(16, 64, 4), (32, 64, 4), (64, 64, 4), (64, 64, 8)]
