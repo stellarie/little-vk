@@ -1,0 +1,60 @@
+#version 450
+// Cross-entropy of one row of logits[M, V] per workgroup. loss[m] = lse - logits[m, tgt[m]], and
+// the logits are overwritten with dlogits = (softmax - onehot) * scale, scale = 1/M for a mean loss.
+// Buffers: logits, tgt, loss.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer L { float logits[]; };
+layout(std430, binding = 1) readonly buffer T { int tgt[]; };
+layout(std430, binding = 2) buffer Loss { float loss[]; };
+layout(push_constant) uniform P { uint V; uint ldl; float scale; } pc;
+
+// One slot per subgroup of the 64 invocations covers any subgroup size.
+shared float sh[64];
+
+float group_max(float v)
+{
+    v = subgroupMax(v);
+    barrier();
+    if (subgroupElect()) sh[gl_SubgroupID] = v;
+    barrier();
+    float r = sh[0];
+    for (uint i = 1u; i < gl_NumSubgroups; i++) r = max(r, sh[i]);
+    return r;
+}
+
+float group_sum(float v)
+{
+    v = subgroupAdd(v);
+    barrier();
+    if (subgroupElect()) sh[gl_SubgroupID] = v;
+    barrier();
+    float r = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) r += sh[i];
+    return r;
+}
+
+void main()
+{
+    uint t = gl_LocalInvocationID.x;
+    uint m = gl_WorkGroupID.x;
+    uint base = m * pc.ldl;
+    float mx = -3.0e38;
+    for (uint v = t; v < pc.V; v += 64u) mx = max(mx, logits[base + v]);
+    mx = group_max(mx);
+    float sum = 0.0;
+    for (uint v = t; v < pc.V; v += 64u) sum += exp(logits[base + v] - mx);
+    float lse = mx + log(group_sum(sum));
+    uint target = uint(tgt[m]);
+    // The invocation that owns the target logit reads it before it overwrites it.
+    for (uint v = t; v < pc.V; v += 64u) {
+        float x = logits[base + v];
+        float p = exp(x - lse);
+        if (v == target) {
+            loss[m] = lse - x;
+            p -= 1.0;
+        }
+        logits[base + v] = p * pc.scale;
+    }
+}

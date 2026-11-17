@@ -1,14 +1,25 @@
 #version 450
 // x[k] = emb[tok[0], k]. The token comes from the previous argmax dispatch.
+// ROWS: x[m,k] = emb[tok[m], k], one row per token, workgroup row m = gl_WorkGroupID.y.
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer E { float emb[]; };
 layout(std430, binding = 1) readonly buffer T { int tok[]; };
 layout(std430, binding = 2) buffer X { float x[]; };
+#ifdef ROWS
+layout(push_constant) uniform P { uint H; uint ldemb; uint ldx; } pc;
+void main()
+{
+    uint k = gl_GlobalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (k < pc.H) x[m * pc.ldx + k] = emb[uint(tok[m]) * pc.ldemb + k];
+}
+#else
 layout(push_constant) uniform P { uint H; uint ldemb; } pc;
 void main()
 {
     uint k = gl_GlobalInvocationID.x;
     if (k < pc.H) x[k] = emb[uint(tok[0]) * pc.ldemb + k];
 }
+#endif

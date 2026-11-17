@@ -1,0 +1,80 @@
+#version 450
+// Backward of y = x * r * g with r = rsqrt(mean(x^2) + eps). xhat = x * r.
+// DX: one row per workgroup. dx = r * (dy*g - xhat * mean(dy*g*xhat)). Also writes r[row] for DG.
+//     Buffers: x, g, dy, dx, r.
+// DG: dg[k] = sum over rows of dy * xhat, a column sum with 32 row lanes per column.
+//     Buffers: x, dy, r, dg. Run it after DX, which writes r.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+#ifdef DX
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 1) readonly buffer G { vec4 g[]; };
+layout(std430, binding = 2) readonly buffer Dy { vec4 dy[]; };
+layout(std430, binding = 3) buffer Dx { vec4 dx[]; };
+layout(std430, binding = 4) buffer R { float rinv[]; };
+layout(push_constant) uniform P { uint kq; float eps; } pc;
+
+// One slot per subgroup of the 64 invocations covers any subgroup size.
+shared float sh[64];
+
+float group_sum(float v)
+{
+    v = subgroupAdd(v);
+    barrier();
+    if (subgroupElect()) sh[gl_SubgroupID] = v;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) tot += sh[i];
+    return tot;
+}
+
+void main()
+{
+    uint t = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint base = row * pc.kq;
+    float n = float(pc.kq * 4u);
+    float ss = 0.0;
+    for (uint q = t; q < pc.kq; q += 64u) {
+        vec4 v = x[base + q];
+        ss += dot(v, v);
+    }
+    float r = inversesqrt(group_sum(ss) / n + pc.eps);
+    float d = 0.0;
+    for (uint q = t; q < pc.kq; q += 64u) d += dot(dy[base + q] * g[q], x[base + q] * r);
+    float mean = group_sum(d) / n;
+    for (uint q = t; q < pc.kq; q += 64u)
+        dx[base + q] = r * (dy[base + q] * g[q] - x[base + q] * r * mean);
+    if (t == 0u) rinv[row] = r;
+}
+#endif
+
+#ifdef DG
+layout(local_size_x = 32, local_size_y = 32) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Dy { float dy[]; };
+layout(std430, binding = 2) readonly buffer R { float rinv[]; };
+layout(std430, binding = 3) buffer Dg { float dg[]; };
+layout(push_constant) uniform P { uint M; uint K; } pc;
+
+shared float part[32][32];
+
+void main()
+{
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint k = gl_WorkGroupID.x * 32u + tx;
+    float s = 0.0;
+    if (k < pc.K)
+        for (uint m = ty; m < pc.M; m += 32u) s += dy[m * pc.K + k] * x[m * pc.K + k] * rinv[m];
+    part[ty][tx] = s;
+    barrier();
+    if (ty == 0u && k < pc.K) {
+        float tot = 0.0;
+        for (uint i = 0u; i < 32u; i++) tot += part[i][tx];
+        dg[k] = tot;
+    }
+}
+#endif

@@ -1,0 +1,154 @@
+#version 450
+// Causal attention for training, one KV head shared by H query heads, scale = 1/sqrt(hd).
+// qkv is [M, ld]: q at column 0 (H heads of hd), k at H*hd, v at (H+1)*hd. Row m = b*T + t.
+// The T x T probabilities are never stored: p[t,s] = exp(scale * q[t].k[s] - lse[t]).
+// lse and c are [M, H]. One invocation per (row, head), or per row for BW_COL; no tiling.
+// FWD: y[M, ldy] and lse. Buffers: qkv, y, lse.
+// BW_ROW: with g[t,s] = dy[t].v[s], c[t] = sum_s p g and dq[t] = scale * sum_s p (g - c[t]) k[s].
+//     Writes c and the q columns of dqkv. Buffers: qkv, dy, lse, c, dqkv.
+// BW_COL: dk[s] = scale * sum over heads and t >= s of p (g - c) q[t], dv[s] = sum over the same
+//     of p dy[t]. Writes the k and v columns of dqkv. Buffers: qkv, dy, lse, c, dqkv.
+// Every private array holds one head, so hd is at most HD_MAX.
+#define HD_MAX 128
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint M; uint T; uint H; uint hd; uint ld; uint ldy; float scale; } pc;
+
+#ifdef FWD
+layout(std430, binding = 0) readonly buffer Qkv { float qkv[]; };
+layout(std430, binding = 1) buffer Y { float y[]; };
+layout(std430, binding = 2) buffer Lse { float lse[]; };
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.M * pc.H) return;
+    uint m = i / pc.H;
+    uint h = i % pc.H;
+    uint first = m - m % pc.T;
+    uint kc = pc.H * pc.hd;
+    uint vc = kc + pc.hd;
+    float q[HD_MAX];
+    float acc[HD_MAX];
+    for (uint d = 0u; d < pc.hd; d++) {
+        q[d] = qkv[m * pc.ld + h * pc.hd + d];
+        acc[d] = 0.0;
+    }
+    // Online softmax: acc holds sum p v relative to the running maximum mx.
+    float mx = -3.0e38;
+    float l = 0.0;
+    for (uint r = first; r <= m; r++) {
+        uint row = r * pc.ld;
+        float s = 0.0;
+        for (uint d = 0u; d < pc.hd; d++) s += q[d] * qkv[row + kc + d];
+        s *= pc.scale;
+        float nm = max(mx, s);
+        float corr = exp(mx - nm);
+        float p = exp(s - nm);
+        l = l * corr + p;
+        for (uint d = 0u; d < pc.hd; d++) acc[d] = acc[d] * corr + p * qkv[row + vc + d];
+        mx = nm;
+    }
+    for (uint d = 0u; d < pc.hd; d++) y[m * pc.ldy + h * pc.hd + d] = acc[d] / l;
+    lse[i] = mx + log(l);
+}
+#endif
+
+#if defined(BW_ROW) || defined(BW_COL)
+layout(std430, binding = 0) readonly buffer Qkv { float qkv[]; };
+layout(std430, binding = 1) readonly buffer Dy { float dy[]; };
+layout(std430, binding = 2) readonly buffer Lse { float lse[]; };
+layout(std430, binding = 4) buffer Dqkv { float dqkv[]; };
+#endif
+
+#ifdef BW_ROW
+layout(std430, binding = 3) buffer C { float c[]; };
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.M * pc.H) return;
+    uint m = i / pc.H;
+    uint h = i % pc.H;
+    uint first = m - m % pc.T;
+    uint kc = pc.H * pc.hd;
+    uint vc = kc + pc.hd;
+    float q[HD_MAX];
+    float g[HD_MAX];
+    for (uint d = 0u; d < pc.hd; d++) {
+        q[d] = qkv[m * pc.ld + h * pc.hd + d];
+        g[d] = dy[m * pc.ldy + h * pc.hd + d];
+    }
+    float ct = 0.0;
+    for (uint r = first; r <= m; r++) {
+        uint row = r * pc.ld;
+        float s = 0.0;
+        float gs = 0.0;
+        for (uint d = 0u; d < pc.hd; d++) {
+            s += q[d] * qkv[row + kc + d];
+            gs += g[d] * qkv[row + vc + d];
+        }
+        ct += exp(s * pc.scale - lse[i]) * gs;
+    }
+    float dq[HD_MAX];
+    for (uint d = 0u; d < pc.hd; d++) dq[d] = 0.0;
+    for (uint r = first; r <= m; r++) {
+        uint row = r * pc.ld;
+        float s = 0.0;
+        float gs = 0.0;
+        for (uint d = 0u; d < pc.hd; d++) {
+            s += q[d] * qkv[row + kc + d];
+            gs += g[d] * qkv[row + vc + d];
+        }
+        float ds = exp(s * pc.scale - lse[i]) * (gs - ct) * pc.scale;
+        for (uint d = 0u; d < pc.hd; d++) dq[d] += ds * qkv[row + kc + d];
+    }
+    for (uint d = 0u; d < pc.hd; d++) dqkv[m * pc.ld + h * pc.hd + d] = dq[d];
+    c[i] = ct;
+}
+#endif
+
+#ifdef BW_COL
+layout(std430, binding = 3) readonly buffer C { float c[]; };
+
+void main()
+{
+    uint s = gl_GlobalInvocationID.x;
+    if (s >= pc.M) return;
+    uint first = s - s % pc.T;
+    uint last = first + pc.T;
+    uint kc = pc.H * pc.hd;
+    uint vc = kc + pc.hd;
+    float ks[HD_MAX];
+    float vs[HD_MAX];
+    float dk[HD_MAX];
+    float dv[HD_MAX];
+    for (uint d = 0u; d < pc.hd; d++) {
+        ks[d] = qkv[s * pc.ld + kc + d];
+        vs[d] = qkv[s * pc.ld + vc + d];
+        dk[d] = 0.0;
+        dv[d] = 0.0;
+    }
+    for (uint h = 0u; h < pc.H; h++) {
+        for (uint t = s; t < last; t++) {
+            uint qo = t * pc.ld + h * pc.hd;
+            uint go = t * pc.ldy + h * pc.hd;
+            float sc = 0.0;
+            float gs = 0.0;
+            for (uint d = 0u; d < pc.hd; d++) {
+                sc += qkv[qo + d] * ks[d];
+                gs += dy[go + d] * vs[d];
+            }
+            float p = exp(sc * pc.scale - lse[t * pc.H + h]);
+            float ds = p * (gs - c[t * pc.H + h]) * pc.scale;
+            for (uint d = 0u; d < pc.hd; d++) {
+                dk[d] += ds * qkv[qo + d];
+                dv[d] += p * dy[go + d];
+            }
+        }
+    }
+    for (uint d = 0u; d < pc.hd; d++) {
+        dqkv[s * pc.ld + kc + d] = dk[d];
+        dqkv[s * pc.ld + vc + d] = dv[d];
+    }
+}
+#endif

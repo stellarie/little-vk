@@ -1,0 +1,351 @@
+"""Training ops (little_vk.trainops) against float64 numpy references.
+
+C1.1: the device output matches the reference. C1.2: nothing outside the logical shape is
+written. C1.3: each reference backward is the derivative of its forward. Every op runs on
+shape classes: aligned, last tile partial, one row, T = 1, and a larger T.
+"""
+from functools import partial
+from typing import NamedTuple
+
+import numpy as np
+import pytest
+
+import ref_ops as ref
+from little_vk import trainops
+from little_vk.kernels import rms_rel_err
+
+BOUND = 1e-5
+FD_STEP = 1e-6
+FD_BOUND = 1e-6
+# Filler for padding and for outputs: an op that writes outside its shape changes it.
+SENT = np.float32(-7.5)
+
+
+class Slot(NamedTuple):
+    """One device buffer. An output has the reference in `want` for the `region` of `init`."""
+    init: np.ndarray
+    want: np.ndarray | None = None
+    region: tuple | None = None
+    reduce: bool = False
+
+
+def framed(a, shape, dtype=np.float32):
+    full = np.full(shape, SENT, dtype)
+    full[tuple(slice(0, n) for n in a.shape)] = a
+    return full
+
+
+def inp(a, shape=None, dtype=np.float32):
+    return Slot(framed(a, shape or a.shape, dtype))
+
+
+def out(want, shape, start=None, region=None, reduce=False):
+    """An output inside a larger buffer. `start` is the logical content of an in-place buffer."""
+    init = np.full(shape, SENT, np.float32) if start is None else framed(start, shape)
+    return Slot(init, want, region or tuple(slice(0, n) for n in want.shape), reduce)
+
+
+def run_op(ctx, op, dims, slots):
+    with ctx.scope():
+        bufs = [ctx.upload(s.init) for s in slots]
+        cmd = ctx.cmd().begin()
+        trainops.record(cmd, op, bufs, dims)
+        cmd.end().submit()
+        return [b.read(s.init.dtype, s.init.size).reshape(s.init.shape) for b, s in zip(bufs, slots)]
+
+
+def rel_err(got, want):
+    if not np.any(want):  # an all-zero reference has no scale: compare against unit
+        return float(np.abs(got).max())
+    return rms_rel_err(got, want)
+
+
+def f32(a):
+    return np.ascontiguousarray(a, dtype=np.float32)
+
+
+def axpy_case(rng, n):
+    x, y = f32(rng.standard_normal(n)), f32(rng.standard_normal(n))
+    want = ref.axpy(0.37, x.astype(np.float64), y.astype(np.float64))
+    return {"n": n, "a": 0.37}, [inp(x, (n + 5,)), out(want, (n + 5,), start=y)]
+
+
+def embed_rows_case(rng, m, h, v, pad):
+    emb = f32(rng.standard_normal((v, h)))
+    tok = rng.integers(0, v, m).astype(np.int32)
+    want = ref.embed_rows(emb.astype(np.float64), tok)
+    dims = {"M": m, "H": h, "ldemb": h + pad, "ldx": h + pad}
+    return dims, [inp(emb, (v, h + pad)), inp(tok, dtype=np.int32), out(want, (m + 2, h + pad))]
+
+
+def embed_scatter_case(rng, m, k, v, pad, used):
+    """`used` token ids repeat over m rows. rows and ofs are the host's sorted index."""
+    dx, de = f32(rng.standard_normal((m, k))), f32(rng.standard_normal((v, k)))
+    tok = rng.integers(0, used, m)
+    rows = np.argsort(tok, kind="stable").astype(np.int32)
+    ofs = np.concatenate([[0], np.cumsum(np.bincount(tok, minlength=v))]).astype(np.int32)
+    want = ref.embed_scatter(de.astype(np.float64), dx.astype(np.float64), tok)
+    dims = {"V": v, "K": k, "ldx": k + pad, "lde": k + pad}
+    return dims, [inp(dx, (m, k + pad)), inp(rows, dtype=np.int32), inp(ofs, dtype=np.int32),
+                  out(want, (v + 2, k + pad), start=de)]
+
+
+EPS = 1e-5
+
+
+def rmsnorm_case(rng, m, k):
+    x, g = f32(rng.standard_normal((m, k))), f32(1 + 0.3 * rng.standard_normal(k))
+    want = ref.rmsnorm(x.astype(np.float64), g.astype(np.float64), EPS)
+    return {"M": m, "K": k, "eps": EPS}, [inp(x), inp(g), out(want, (m + 2, k))]
+
+
+def rmsnorm_bw_dx_case(rng, m, k):
+    x, dy = f32(rng.standard_normal((m, k))), f32(rng.standard_normal((m, k)))
+    g = f32(1 + 0.3 * rng.standard_normal(k))
+    x64 = x.astype(np.float64)
+    dx, _ = ref.rmsnorm_bw(x64, g.astype(np.float64), dy.astype(np.float64), EPS)
+    return {"M": m, "K": k, "eps": EPS}, [inp(x), inp(g), inp(dy), out(dx, (m + 2, k)),
+                                          out(ref.rmsnorm_rinv(x64, EPS), (m + 3,))]
+
+
+def rmsnorm_bw_dg_case(rng, m, k):
+    x, dy = f32(rng.standard_normal((m, k))), f32(rng.standard_normal((m, k)))
+    x64 = x.astype(np.float64)
+    r = f32(ref.rmsnorm_rinv(x64, EPS))
+    _, dg = ref.rmsnorm_bw(x64, np.ones(k), dy.astype(np.float64), EPS)
+    return {"M": m, "K": k}, [inp(x), inp(dy), inp(r), out(dg, (k + 3,))]
+
+
+def rope_tables(t, hd):
+    ang = np.arange(t)[:, None] * 10000.0 ** (-np.arange(0, hd, 2) / hd)[None, :]
+    return f32(np.cos(ang)), f32(np.sin(ang))
+
+
+def rope_case(rng, b, t, h, hd, pad, inverse=False):
+    """q has h heads and k one head, so h + 1 heads rotate and v stays."""
+    m, width = b * t, (h + 2) * hd
+    qkv = f32(rng.standard_normal((m, width)))
+    cos, sin = rope_tables(t, hd)
+    want = ref.rope(qkv.astype(np.float64), cos.astype(np.float64), sin.astype(np.float64), h + 1, hd, inverse)
+    dims = {"M": m, "T": t, "heads": h + 1, "hd": hd, "ld": width + pad}
+    return dims, [out(want[:, :(h + 1) * hd], (m + 2, width + pad), start=qkv), inp(cos), inp(sin)]
+
+
+def attn_inputs(rng, b, t, h, hd, pad):
+    m = b * t
+    qkv, dy = f32(rng.standard_normal((m, (h + 2) * hd))), f32(rng.standard_normal((m, h * hd)))
+    dims = {"M": m, "T": t, "H": h, "hd": hd, "ld": (h + 2) * hd + pad, "ldy": h * hd + pad}
+    return m, qkv, dy, dims
+
+
+def attn_fwd_case(rng, b, t, h, hd, pad):
+    m, qkv, _, dims = attn_inputs(rng, b, t, h, hd, pad)
+    y, lse = ref.attn(qkv.astype(np.float64), t, h, hd)
+    return dims, [inp(qkv, (m, dims["ld"])), out(y, (m + 2, dims["ldy"])), out(lse, (m + 2, h))]
+
+
+def attn_bw_case(rng, b, t, h, hd, pad, part):
+    """The row pass writes c and the q columns of dqkv; the column pass writes the k and v columns."""
+    m, qkv, dy, dims = attn_inputs(rng, b, t, h, hd, pad)
+    qkv64 = qkv.astype(np.float64)
+    lse = f32(ref.attn(qkv64, t, h, hd)[1])
+    dqkv, c = ref.attn_bw(qkv64, dy.astype(np.float64), t, h, hd)
+    ins = [inp(qkv, (m, dims["ld"])), inp(dy, (m, dims["ldy"])), inp(lse)]
+    if part == "row":
+        return dims, ins + [out(c, (m + 2, h)), out(dqkv[:, :h * hd], (m + 2, dims["ld"]))]
+    cols = (slice(0, m), slice(h * hd, (h + 2) * hd))
+    return dims, ins + [inp(f32(c)), out(dqkv[:, h * hd:], (m + 2, dims["ld"]), region=cols)]
+
+
+def swiglu_case(rng, m, f, pad, backward=False):
+    gu = f32(2 * rng.standard_normal((m, 2 * f)))
+    dout = f32(rng.standard_normal((m, f)))
+    dims = {"M": m, "F": f, "lda": 2 * f + pad, "ldo": f + pad}
+    ins = [inp(gu, (m, 2 * f + pad))]
+    if backward:
+        want = ref.swiglu_bw(gu.astype(np.float64), dout.astype(np.float64), f)
+        return dims, ins + [inp(dout, (m, f + pad)), out(want, (m + 2, 2 * f + pad))]
+    return dims, ins + [out(ref.swiglu(gu.astype(np.float64), f), (m + 2, f + pad))]
+
+
+def softmax_ce_case(rng, m, v, pad):
+    logits = f32(3 * rng.standard_normal((m, v)))
+    tgt = rng.integers(0, v, m).astype(np.int32)
+    loss, dlogits = ref.softmax_ce(logits.astype(np.float64), tgt)
+    return {"M": m, "V": v, "ldl": v + pad}, [out(dlogits, (m + 2, v + pad), start=logits),
+                                              inp(tgt, dtype=np.int32), out(loss, (m + 3,))]
+
+
+def sumsq_case(rng, n):
+    """The host adds the partial sums, so the device sum of the partials is the reference."""
+    x = f32(rng.standard_normal(n))
+    groups = trainops.sumsq_groups(n)
+    want = np.array(ref.sumsq(x.astype(np.float64)))
+    return {"n": n}, [inp(x, (n + 5,)), out(want, (groups + 3,), region=(slice(0, groups),), reduce=True)]
+
+
+def adamw_case(rng, n, wd, b2):
+    """The state of step 3 with clip scale 0.7; wd = 0 is the group without decay."""
+    p, g = f32(0.05 * rng.standard_normal(n)), f32(0.01 * rng.standard_normal(n))
+    m, v = f32(0.01 * rng.standard_normal(n)), f32(1e-4 * rng.random(n))
+    hyper = {"lr": 1e-3, "wd": wd, "scale": 0.7, "b1": 0.9, "b2": b2, "c1": 1 - 0.9 ** 3, "c2": 1 - b2 ** 3,
+             "eps": 1e-8}
+    want = ref.adamw(*(a.astype(np.float64) for a in (p, g, m, v)), **hyper)
+    shape = (n + 5,)
+    return {"n": n, **hyper}, [out(want[0], shape, start=p), inp(g, shape), out(want[1], shape, start=m),
+                               out(want[2], shape, start=v)]
+
+
+ROPE_CLASSES = {
+    "aligned": dict(b=2, t=16, h=4, hd=32, pad=0), "partial": dict(b=2, t=5, h=3, hd=8, pad=3),
+    "one_row": dict(b=1, t=1, h=2, hd=4, pad=0), "t1": dict(b=3, t=1, h=2, hd=16, pad=2),
+    "large_t": dict(b=1, t=300, h=2, hd=16, pad=0)}
+
+ATTN_CLASSES = {
+    "aligned": dict(b=2, t=16, h=4, hd=32, pad=0), "partial": dict(b=2, t=37, h=3, hd=12, pad=3),
+    "one_row": dict(b=1, t=1, h=1, hd=8, pad=0), "t1": dict(b=3, t=1, h=2, hd=16, pad=2),
+    "large_t": dict(b=1, t=300, h=2, hd=16, pad=0), "widest_head": dict(b=1, t=8, h=2, hd=128, pad=0)}
+
+SWIGLU_CLASSES = {
+    "aligned": dict(m=8, f=128, pad=0), "partial": dict(m=5, f=100, pad=3), "one_row": dict(m=1, f=33, pad=0),
+    "large": dict(m=300, f=170, pad=4)}
+
+# (op, builder, {shape class: builder arguments}). The T = 1 and larger-T classes apply to
+# the ops that see a sequence; the other ops get a larger row count instead.
+CASES = [
+    ("axpy", axpy_case, {"aligned": dict(n=1024), "partial": dict(n=1000), "one_row": dict(n=1),
+                         "large": dict(n=100003)}),
+    ("embed_rows", embed_rows_case, {
+        "aligned": dict(m=16, h=64, v=100, pad=0), "partial": dict(m=7, h=100, v=50, pad=3),
+        "one_row": dict(m=1, h=33, v=10, pad=0), "large": dict(m=300, h=130, v=400, pad=6)}),
+    ("embed_scatter", embed_scatter_case, {
+        "aligned": dict(m=64, k=64, v=100, pad=0, used=20), "partial": dict(m=33, k=100, v=40, pad=3, used=9),
+        "one_row": dict(m=1, k=33, v=10, pad=0, used=10), "large": dict(m=700, k=130, v=300, pad=6, used=50),
+        "all_same": dict(m=50, k=64, v=10, pad=0, used=1)}),
+    ("rmsnorm", rmsnorm_case, {
+        "aligned": dict(m=8, k=256), "partial": dict(m=5, k=300), "one_row": dict(m=1, k=36),
+        "large": dict(m=300, k=1028)}),
+    ("rmsnorm_bw_dx", rmsnorm_bw_dx_case, {
+        "aligned": dict(m=8, k=256), "partial": dict(m=5, k=300), "one_row": dict(m=1, k=36),
+        "large": dict(m=300, k=1028)}),
+    ("rmsnorm_bw_dg", rmsnorm_bw_dg_case, {
+        "aligned": dict(m=64, k=64), "partial": dict(m=37, k=35), "one_row": dict(m=1, k=36),
+        "large": dict(m=2000, k=100)}),
+    ("rope", rope_case, ROPE_CLASSES),
+    ("rope_inv", partial(rope_case, inverse=True), ROPE_CLASSES),
+    ("attn_fwd", attn_fwd_case, ATTN_CLASSES),
+    ("attn_bw_row", partial(attn_bw_case, part="row"), ATTN_CLASSES),
+    ("attn_bw_col", partial(attn_bw_case, part="col"), ATTN_CLASSES),
+    ("swiglu", swiglu_case, SWIGLU_CLASSES),
+    ("swiglu_bw", partial(swiglu_case, backward=True), SWIGLU_CLASSES),
+    ("softmax_ce", softmax_ce_case, {
+        "aligned": dict(m=8, v=128, pad=0), "partial": dict(m=5, v=100, pad=3), "one_row": dict(m=1, v=33, pad=0),
+        "large": dict(m=40, v=1000, pad=2), "wide_vocab": dict(m=4, v=8192, pad=0)}),
+    ("sumsq", sumsq_case, {"aligned": dict(n=1024), "partial": dict(n=1000), "one_row": dict(n=1),
+                           "large": dict(n=1000003)}),
+    ("adamw", adamw_case, {
+        "aligned": dict(n=1024, wd=0.1, b2=0.95), "partial": dict(n=1000, wd=0.0, b2=0.95),
+        "one_row": dict(n=1, wd=0.1, b2=0.95), "large": dict(n=100003, wd=0.1, b2=0.999)}),
+]
+PARAMS = [pytest.param(op, build, args, id=f"{op}-{cls}")
+          for op, build, classes in CASES for cls, args in classes.items()]
+
+
+def finite_difference(f, x, w):
+    """Central differences of L(x) = sum(w * f(x)) in every element of x."""
+    g = np.zeros_like(x)
+    for i in np.ndindex(x.shape):
+        up, dn = x.copy(), x.copy()
+        up[i] += FD_STEP
+        dn[i] -= FD_STEP
+        g[i] = (np.sum(w * f(up)) - np.sum(w * f(dn))) / (2 * FD_STEP)
+    return g
+
+
+def assert_grad(got, want, what):
+    err = np.sqrt(np.mean((got - want) ** 2)) / np.sqrt(np.mean(want ** 2))
+    assert err <= FD_BOUND, f"{what} rms relative error {err:.2e}"
+
+
+def test_c1_3_reference_matches_finite_difference():
+    rng = np.random.default_rng(20261117)
+    m, k = 6, 8
+    x, g, dy = rng.standard_normal((m, k)), rng.standard_normal(k), rng.standard_normal((m, k))
+    dx, dg = ref.rmsnorm_bw(x, g, dy, 1e-5)
+    assert_grad(dx, finite_difference(lambda a: ref.rmsnorm(a, g, 1e-5), x, dy), "rmsnorm dx")
+    assert_grad(dg, finite_difference(lambda a: ref.rmsnorm(x, a, 1e-5), g, dy), "rmsnorm dg")
+
+    hd, heads, t = 4, 3, 5
+    cos, sin = rng.standard_normal((t, hd // 2)), rng.standard_normal((t, hd // 2))
+    cos, sin = np.cos(cos), np.sin(sin)
+    x, dy = rng.standard_normal((10, 16)), rng.standard_normal((10, 16))
+    dx = ref.rope(dy, cos, sin, heads, hd, inverse=True)
+    assert_grad(dx, finite_difference(lambda a: ref.rope(a, cos, sin, heads, hd), x, dy), "rope dx")
+
+    b, t, h, hd = 2, 5, 3, 4
+    qkv, dy = rng.standard_normal((b * t, (h + 2) * hd)), rng.standard_normal((b * t, h * hd))
+    dqkv, _ = ref.attn_bw(qkv, dy, t, h, hd)
+    assert_grad(dqkv, finite_difference(lambda a: ref.attn(a, t, h, hd)[0], qkv, dy), "attn dqkv")
+
+    f = 5
+    gu, dout = rng.standard_normal((m, 2 * f)), rng.standard_normal((m, f))
+    assert_grad(ref.swiglu_bw(gu, dout, f), finite_difference(lambda a: ref.swiglu(a, f), gu, dout), "swiglu dgu")
+
+    logits, tgt = rng.standard_normal((m, k)), rng.integers(0, k, m)
+    dlogits = ref.softmax_ce(logits, tgt)[1]
+    assert_grad(dlogits, finite_difference(lambda a: ref.softmax_ce(a, tgt)[0].mean(keepdims=True), logits,
+                                           np.ones(1)), "softmax_ce dlogits")
+
+    emb, tok, dx = rng.standard_normal((7, k)), np.array([3, 1, 3, 3, 0, 6]), rng.standard_normal((m, k))
+    de = ref.embed_scatter(np.zeros_like(emb), dx, tok)
+    assert_grad(de, finite_difference(lambda a: ref.embed_rows(a, tok), emb, dx), "embed de")
+
+
+BAD_REQUESTS = [
+    ("gelu", {}, "unknown op 'gelu'"),
+    ("rmsnorm", {"M": 4, "K": 6, "eps": EPS}, "rmsnorm: K=6"),
+    ("rmsnorm_bw_dx", {"M": 4, "K": 7, "eps": EPS}, "rmsnorm_bw_dx: K=7"),
+    ("rope", {"M": 4, "T": 4, "heads": 2, "hd": 5, "ld": 40}, "rope: hd=5"),
+    ("rope", {"M": 4, "T": 4, "heads": 2, "hd": 8, "ld": 15}, "rope: ld=15"),
+    ("attn_fwd", {"M": 6, "T": 4, "H": 2, "hd": 8, "ld": 32, "ldy": 16}, "attn_fwd: M=6"),
+    ("attn_bw_col", {"M": 8, "T": 4, "H": 2, "hd": 130, "ld": 600, "ldy": 300}, "attn_bw_col: hd=130"),
+    ("swiglu", {"M": 4, "lda": 16, "ldo": 8}, "swiglu: dimension 'F'"),
+    ("softmax_ce", {"M": 70000, "V": 8, "ldl": 8}, "softmax_ce: M=70000"),
+    ("axpy", {"n": 0, "a": 1.0}, "axpy: n=0"),
+    ("embed_scatter", {"V": 4, "K": 16, "ldx": 8, "lde": 16}, "embed_scatter: ldx=8"),
+]
+
+
+@pytest.mark.parametrize("op,dims,message", BAD_REQUESTS, ids=[f"{r[0]}-{i}" for i, r in enumerate(BAD_REQUESTS)])
+def test_given_bad_op_when_record_then_value_error(op, dims, message):
+    """The check runs before any device call, so a missing command buffer proves nothing was recorded."""
+    bufs = [None] * trainops.OPS[op].n_bufs if op in trainops.OPS else []
+    with pytest.raises(ValueError, match=message):
+        trainops.record(None, op, bufs, dims)
+
+
+def test_given_wrong_buffer_count_when_record_then_value_error():
+    with pytest.raises(ValueError, match="axpy.*2 buffers"):
+        trainops.record(None, "axpy", [None] * 3, {"n": 4, "a": 1.0})
+
+
+@pytest.mark.parametrize("op,build,args", PARAMS)
+def test_c1_1_op_matches_reference(ctx, rng, op, build, args):
+    dims, slots = build(rng, **args)
+    got = run_op(ctx, op, dims, slots)
+    for i, (s, g) in enumerate(zip(slots, got)):
+        if s.want is not None:
+            g = g[s.region].sum(dtype=np.float64) if s.reduce else g[s.region]
+            err = rel_err(g, s.want)
+            assert err <= BOUND, f"{op} buffer {i}: rms relative error {err:.2e}"
+
+
+@pytest.mark.parametrize("op,build,args", PARAMS)
+def test_c1_2_padding_stays_unwritten(ctx, rng, op, build, args):
+    dims, slots = build(rng, **args)
+    got = run_op(ctx, op, dims, slots)
+    for i, (s, g) in enumerate(zip(slots, got)):
+        outside = np.ones(s.init.shape, bool)
+        if s.want is not None:
+            outside[s.region] = False
+        np.testing.assert_array_equal(g[outside], s.init[outside], err_msg=f"{op} buffer {i}")
