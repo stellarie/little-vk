@@ -125,7 +125,7 @@ For comparison, these numbers come from 2026-11-17 on the same machine, for the 
 - The fused kernels keep only the log-sum-exp of each row. They run about 15 times slower than the GEMM attention at run F. At 16 x 1024, `auto` picks them, and one step took about 11.7 s.
 - `attn="gemm"` raises `ValueError` when the GEMM attention cannot run. It does not apply the 2 GiB budget.
 - `DeviceAdamW` has no `state_dict`. You cannot save or load the moments and the step count.
-- `train/train.py` does not use the device step yet.
+- `train/train.py --matmul vkstep` uses the device step for run F only. It ignores `--micro` and cannot `--resume`.
 - `attn_decode` accepts a KV length from 1 to 512. The Python wrapper raises `ValueError` before dispatch for any other length.
 - `attn_decode` and `argmax` need a subgroup size of 32 or more. `Ctx.pipe` requests it through subgroup size control. Pipeline creation fails with an error when the device cannot provide it.
 - The benchmarks that report GPU load take it from typeperf on Windows and from DRM fdinfo on Linux. DRM fdinfo needs the amdgpu driver. `bench/train_step_dev.py` reports no GPU load.
