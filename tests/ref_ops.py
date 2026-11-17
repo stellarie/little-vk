@@ -87,6 +87,33 @@ def attn_bw(qkv, dy, t, h, hd):
     return dqkv, c.transpose(0, 2, 1).reshape(-1, h)
 
 
+def _row_spans(rows, t, h, blk):
+    """For row r = m * h + head of the stacked score matrix: keep[r, s] is True where the row sees key s
+    (s <= m % t), and live[r, s] where the row pass writes, up to the end of the row's block of blk tokens."""
+    tq = ((np.arange(rows) // h) % t)[:, None]
+    s = np.arange(t)[None, :]
+    return s <= tq, s < np.minimum(t, (tq // blk + 1) * blk)
+
+
+def attn_softmax(s, t, h, hd, blk):
+    """Probabilities from the raw scores q.k of the stacked matrix s [M*h, t]. Columns past the block stay."""
+    keep, live = _row_spans(s.shape[0], t, h, blk)
+    x = np.where(keep, s / np.sqrt(hd), -np.inf)
+    e = np.exp(x - x.max(axis=1, keepdims=True))
+    return np.where(live, e / e.sum(axis=1, keepdims=True), s)
+
+
+def attn_softmax_bw(p, g, t, h, hd, blk):
+    """dS of the stacked matrices p and g = dy.v, scale included. Columns past the block stay."""
+    keep, live = _row_spans(p.shape[0], t, h, blk)
+    c = np.where(keep, p * g, 0.0).sum(axis=1, keepdims=True)
+    return np.where(keep, p * (g - c) / np.sqrt(hd), np.where(live, 0.0, g))
+
+
+def copy_cols(src, k):
+    return src[:, :k].copy()
+
+
 def swiglu(gu, f):
     g, u = gu[:, :f], gu[:, f:2 * f]
     return g / (1.0 + np.exp(-g)) * u

@@ -157,6 +157,31 @@ def attn_bw_case(rng, b, t, h, hd, pad, part):
     return dims, ins + [inp(f32(c)), out(dqkv[:, h * hd:], (m + 2, dims["ld"]), region=cols)]
 
 
+def attn_softmax_case(rng, b, t, h, hd, pad, blk=None):
+    """The scores of stacked rows m * h + head become probabilities in place. Entries past the diagonal
+    and inside the row's block of blk tokens become 0, the others stay."""
+    m, blk = b * t, blk or t
+    s = f32(3 * rng.standard_normal((m * h, t)))
+    want = ref.attn_softmax(s.astype(np.float64), t, h, hd, blk)
+    dims = {"M": m, "T": t, "H": h, "hd": hd, "ldp": t + pad, "blk": blk}
+    return dims, [out(want, (m * h + 2, t + pad), start=s)]
+
+
+def attn_softmax_bw_case(rng, b, t, h, hd, pad, blk=None):
+    m, blk = b * t, blk or t
+    p = f32(ref.attn_softmax(3 * rng.standard_normal((m * h, t)), t, h, hd, t))
+    g = f32(rng.standard_normal((m * h, t)))
+    want = ref.attn_softmax_bw(p.astype(np.float64), g.astype(np.float64), t, h, hd, blk)
+    dims = {"M": m, "T": t, "H": h, "hd": hd, "ldp": t + pad, "blk": blk}
+    return dims, [inp(p, (m * h, t + pad)), out(want, (m * h + 2, t + pad), start=g)]
+
+
+def copy_cols_case(rng, m, k, spad, dpad):
+    src = f32(rng.standard_normal((m, k + spad)))
+    return {"M": m, "K": k, "lds": k + spad, "ldd": k + dpad}, [
+        inp(src), out(ref.copy_cols(src, k), (m + 2, k + dpad))]
+
+
 def swiglu_case(rng, m, f, pad, backward=False):
     gu = f32(2 * rng.standard_normal((m, 2 * f)))
     dout = f32(rng.standard_normal((m, f)))
@@ -206,6 +231,12 @@ ATTN_CLASSES = {
     "one_row": dict(b=1, t=1, h=1, hd=8, pad=0), "t1": dict(b=3, t=1, h=2, hd=16, pad=2),
     "large_t": dict(b=1, t=300, h=2, hd=16, pad=0), "widest_head": dict(b=1, t=8, h=2, hd=128, pad=0)}
 
+# blk is the block of tokens whose rows end at the block boundary: a row writes up to there, not to T.
+ROWS_CLASSES = ATTN_CLASSES | {
+    "blocked": dict(b=2, t=37, h=3, hd=12, pad=3, blk=8), "block_of_one": dict(b=1, t=9, h=2, hd=8, pad=0, blk=1),
+    "block_past_t": dict(b=2, t=5, h=2, hd=8, pad=1, blk=64),
+    "large_blocked": dict(b=1, t=300, h=2, hd=16, pad=0, blk=64)}
+
 SWIGLU_CLASSES = {
     "aligned": dict(m=8, f=128, pad=0), "partial": dict(m=5, f=100, pad=3), "one_row": dict(m=1, f=33, pad=0),
     "large": dict(m=300, f=170, pad=4)}
@@ -236,6 +267,11 @@ CASES = [
     ("attn_fwd", attn_fwd_case, ATTN_CLASSES),
     ("attn_bw_row", partial(attn_bw_case, part="row"), ATTN_CLASSES),
     ("attn_bw_col", partial(attn_bw_case, part="col"), ATTN_CLASSES),
+    ("attn_softmax", attn_softmax_case, ROWS_CLASSES),
+    ("attn_softmax_bw", attn_softmax_bw_case, ROWS_CLASSES),
+    ("copy_cols", copy_cols_case, {
+        "aligned": dict(m=8, k=64, spad=32, dpad=0), "partial": dict(m=5, k=100, spad=3, dpad=7),
+        "one_row": dict(m=1, k=33, spad=0, dpad=0), "large": dict(m=300, k=130, spad=64, dpad=0)}),
     ("swiglu", swiglu_case, SWIGLU_CLASSES),
     ("swiglu_bw", partial(swiglu_case, backward=True), SWIGLU_CLASSES),
     ("softmax_ce", softmax_ce_case, {
@@ -301,6 +337,39 @@ def test_c1_3_reference_matches_finite_difference():
     assert_grad(de, finite_difference(lambda a: ref.embed_rows(a, tok), emb, dx), "embed de")
 
 
+def test_gemm_attention_decomposition_matches_fused_reference():
+    """The matrix products and row passes of the GEMM attention give ref.attn and ref.attn_bw. A block of
+    blk tokens uses only the keys up to its end, the head sum of dK and dV is the reduction over the stacked
+    rows (t, head), and the products never read an entry that the row passes leave alone (they are NaN)."""
+    rng = np.random.default_rng(20261117)
+    b, t, h, hd, blk = 2, 11, 3, 4, 4
+    m = b * t
+    qkv, dy = rng.standard_normal((m, (h + 2) * hd)), rng.standard_normal((m, h * hd))
+    want_y, _ = ref.attn(qkv, t, h, hd)
+    want_dqkv, _ = ref.attn_bw(qkv, dy, t, h, hd)
+    qp, k, v = (qkv[:, :h * hd].reshape(b, t * h, hd), qkv[:, h * hd:(h + 1) * hd].reshape(b, t, hd),
+                qkv[:, (h + 1) * hd:].reshape(b, t, hd))
+    dyp = dy.reshape(b, t * h, hd)
+    y, dq, dk, dv = (np.zeros((b, t * h, hd)), np.zeros((b, t * h, hd)), np.zeros((b, t, hd)), np.zeros((b, t, hd)))
+    for i in range(b):
+        s, g = np.full((t * h, t), np.nan), np.full((t * h, t), np.nan)
+        blocks = [(c0 * h, min(c0 + blk, t) * h, min(c0 + blk, t)) for c0 in range(0, t, blk)]
+        for r0, r1, end in blocks:
+            s[r0:r1, :end] = qp[i, r0:r1] @ k[i, :end].T
+        p = ref.attn_softmax(s, t, h, hd, blk)
+        for r0, r1, end in blocks:
+            y[i, r0:r1] = p[r0:r1, :end] @ v[i, :end]
+            g[r0:r1, :end] = dyp[i, r0:r1] @ v[i, :end].T
+        ds = ref.attn_softmax_bw(p, g, t, h, hd, blk)
+        for r0, r1, end in blocks:
+            dq[i, r0:r1] = ds[r0:r1, :end] @ k[i, :end]
+            dk[i, r0 // h:end] = ds[r0:, r0 // h:end].T @ qp[i, r0:]
+            dv[i, r0 // h:end] = p[r0:, r0 // h:end].T @ dyp[i, r0:]
+    np.testing.assert_allclose(y.reshape(m, h * hd), want_y, atol=1e-12)
+    got = np.concatenate([dq.reshape(m, h * hd), dk.reshape(m, hd), dv.reshape(m, hd)], axis=1)
+    np.testing.assert_allclose(got, want_dqkv, atol=1e-12)
+
+
 BAD_REQUESTS = [
     ("gelu", {}, "unknown op 'gelu'"),
     ("rmsnorm", {"M": 4, "K": 6, "eps": EPS}, "rmsnorm: K=6"),
@@ -309,6 +378,11 @@ BAD_REQUESTS = [
     ("rope", {"M": 4, "T": 4, "heads": 2, "hd": 8, "ld": 15}, "rope: ld=15"),
     ("attn_fwd", {"M": 6, "T": 4, "H": 2, "hd": 8, "ld": 32, "ldy": 16}, "attn_fwd: M=6"),
     ("attn_bw_col", {"M": 8, "T": 4, "H": 2, "hd": 130, "ld": 600, "ldy": 300}, "attn_bw_col: hd=130"),
+    ("attn_softmax", {"M": 6, "T": 4, "H": 2, "hd": 8, "ldp": 4, "blk": 4}, "attn_softmax: M=6"),
+    ("attn_softmax", {"M": 8, "T": 4, "H": 2, "hd": 8, "ldp": 3, "blk": 4}, "attn_softmax: ldp=3"),
+    ("attn_softmax", {"M": 8, "T": 4, "H": 2, "hd": 8, "ldp": 4, "blk": 0}, "attn_softmax: blk=0"),
+    ("attn_softmax_bw", {"M": 8, "T": 4, "H": 2, "hd": 0, "ldp": 4, "blk": 4}, "attn_softmax_bw: hd=0"),
+    ("copy_cols", {"M": 4, "K": 16, "lds": 8, "ldd": 16}, "copy_cols: lds=8"),
     ("swiglu", {"M": 4, "lda": 16, "ldo": 8}, "swiglu: dimension 'F'"),
     ("softmax_ce", {"M": 70000, "V": 8, "ldl": 8}, "softmax_ce: M=70000"),
     ("axpy", {"n": 0, "a": 1.0}, "axpy: n=0"),

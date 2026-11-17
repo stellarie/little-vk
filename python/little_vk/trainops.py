@@ -17,6 +17,8 @@ from .kernels import ceil_div
 MAX_GRID = 65535
 # attn_train.comp keeps one head in private arrays of HD_MAX floats.
 ATTN_MAX_HD = 128
+# Rows of the stacked scores that one workgroup of attn_rows.comp takes.
+ATTN_ROWS_PER_GROUP = 8
 SUMSQ_MAX_GROUPS = 64
 
 
@@ -122,6 +124,24 @@ def _attn_by_row(d):
     return pc, (d.fit("M", ceil_div(m, 64)),)
 
 
+def _attn_rows(d):
+    """The push constants and grid of attn_rows.comp. One workgroup takes ATTN_ROWS_PER_GROUP of the M * H stacked rows."""
+    m, t, h, hd = d.pos("M"), d.pos("T"), d.pos("H"), d.pos("hd")
+    d.need(m % t == 0, "M", f"must be a multiple of T={t}")
+    d.at_least("ldp", t)
+    blk = d.pos("blk")
+    groups = ceil_div(m * h, ATTN_ROWS_PER_GROUP)
+    wide = min(groups, MAX_GRID)
+    return push("IIIIIf", m, t, h, d["ldp"], blk, hd ** -0.5), (wide, d.fit("M", ceil_div(groups, wide)))
+
+
+def _copy_cols(d):
+    m, k = d.fit("M", d.pos("M")), d.pos("K")
+    d.at_least("lds", k)
+    d.at_least("ldd", k)
+    return push("III", k, d["lds"], d["ldd"]), (ceil_div(k, 64), m)
+
+
 def _swiglu_shape(d):
     """gu holds the gate in columns 0..F-1 and the up projection in F..2F-1."""
     m, f = d.fit("M", d.pos("M")), d.pos("F")
@@ -176,6 +196,9 @@ OPS = {
     "rmsnorm": Op("rmsnorm", 3, _rmsnorm, alias=3),
     "rope": Op("rope", 3, _rope),
     "attn_fwd": Op("attn_fwd", 3, _attn_by_head),
+    "attn_softmax": Op("attn_softmax", 1, _attn_rows),
+    "attn_softmax_bw": Op("attn_softmax_bw", 2, _attn_rows),
+    "copy_cols": Op("copy_cols", 2, _copy_cols),
     "swiglu": Op("act_swiglu", 2, _swiglu),
     "softmax_ce": Op("softmax_ce", 3, _softmax_ce),
     "embed_scatter": Op("embed_scatter", 4, _embed_scatter),

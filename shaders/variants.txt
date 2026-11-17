@@ -269,6 +269,9 @@ rope_inv|rope.comp|3|16|INV=1
 attn_fwd|attn_train.comp|3|28|FWD=1
 attn_bw_row|attn_train.comp|5|28|BW_ROW=1
 attn_bw_col|attn_train.comp|5|28|BW_COL=1
+attn_softmax|attn_rows.comp|1|24|SOFTMAX=1
+attn_softmax_bw|attn_rows.comp|2|24|SOFTMAX_BW=1
+copy_cols|attn_rows.comp|2|12|COPY=1
 act_swiglu_bw|act_swiglu_bw.comp|3|12|
 softmax_ce|softmax_ce.comp|3|12|
 sumsq|sumsq.comp|2|4|

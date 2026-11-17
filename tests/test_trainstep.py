@@ -4,11 +4,13 @@ C2.1: loss and every gradient match the reference. C2.2: a step moves at most 12
 between host and device. C2.3: bad dimensions raise before any buffer exists.
 """
 from dataclasses import replace
+from functools import lru_cache
 
 import numpy as np
 import pytest
 
 import ref_decoder
+from little_vk import trainstep
 from little_vk.host import Buf
 from little_vk.kernels import rms_rel_err
 from little_vk.trainstep import Dims, TrainStep
@@ -54,15 +56,24 @@ def widen(params):
     return {k: v.astype(np.float64) for k, v in params.items()}
 
 
-def check_parity(ctx, rng, dims, batch, seq):
+@lru_cache(maxsize=None)
+def reference(dims, batch, seq):
+    """Parameters, tokens and the float64 loss and gradients. The run F reference takes 22 s, so each case runs once."""
+    rng = np.random.default_rng(20261021)
+    params = make_params(rng, param_shapes(dims))
+    tokens = make_tokens(rng, dims, batch, seq)
+    want_loss, want = ref_decoder.loss_and_grads(widen(params), tokens, dims)
+    return params, tokens, want_loss, want
+
+
+def check_parity(ctx, dims, batch, seq, attn):
     """Asserts the bound and returns the loss error and the worst gradient error."""
+    params, tokens, want_loss, want = reference(dims, batch, seq)
     with ctx.scope():
-        step = TrainStep(ctx, dims, batch, seq)
-        params = make_params(rng, step.shapes)
-        tokens = make_tokens(rng, dims, batch, seq)
+        step = TrainStep(ctx, dims, batch, seq, attn=attn)
+        assert step.attn == attn
         step.set_params(params)
         got_loss = step.loss(tokens)
-        want_loss, want = ref_decoder.loss_and_grads(widen(params), tokens, dims)
         loss_err = rms_rel_err(np.array([got_loss]), np.array([want_loss]))
         assert loss_err <= BOUND, f"loss rms relative error {loss_err:.2e}"
         worst = 0.0
@@ -74,12 +85,60 @@ def check_parity(ctx, rng, dims, batch, seq):
         return loss_err, worst
 
 
+@pytest.mark.parametrize("attn", ["gemm", "fused"])
 @pytest.mark.parametrize("label,dims,batch,seq", [
     ("small", SMALL, 2, 24),
+    ("odd_seq", SMALL, 3, 13),
     ("run_f", RUN_F, 8, 512),
 ])
-def test_c2_1_loss_and_grads_match_reference(ctx, rng, label, dims, batch, seq):
-    check_parity(ctx, rng, dims, batch, seq)
+def test_c2_1_loss_and_grads_match_reference(ctx, label, dims, batch, seq, attn):
+    check_parity(ctx, dims, batch, seq, attn)
+
+
+@pytest.mark.parametrize("block", [4, 8])
+def test_c2_1_gemm_attention_in_small_blocks_matches_reference(ctx, monkeypatch, block):
+    """Blocks of 4 and 8 tokens over 13 and 24 tokens: whole blocks, a partial last block, and rows
+    whose block ends before T."""
+    monkeypatch.setattr(trainstep, "ATTN_BLOCK", block)
+    check_parity(ctx, SMALL, 3, 13, "gemm")
+    check_parity(ctx, SMALL, 2, 24, "gemm")
+
+
+def test_attn_auto_picks_gemm_inside_the_budget_and_fused_outside(ctx, monkeypatch):
+    with ctx.scope():
+        step = TrainStep(ctx, SMALL, 2, 8)
+        assert step.attn == "gemm"
+        assert 0 < step.attn_bytes <= trainstep.ATTN_BUDGET_BYTES
+        monkeypatch.setattr(trainstep, "ATTN_BUDGET_BYTES", step.attn_bytes - 1)
+        assert TrainStep(ctx, SMALL, 2, 8).attn == "fused"
+        assert TrainStep(ctx, SMALL, 2, 8, attn="gemm").attn == "gemm"
+
+
+def test_attn_auto_falls_back_when_the_head_is_not_a_multiple_of_16(ctx):
+    narrow = replace(SMALL, n_heads=8)
+    with ctx.scope():
+        assert TrainStep(ctx, narrow, 2, 8).attn == "fused"
+        with pytest.raises(ValueError, match="head_dim"):
+            TrainStep(ctx, narrow, 2, 8, attn="gemm")
+
+
+def test_attn_rejects_an_unknown_mode_before_allocation(ctx):
+    owned = len(ctx._owned)
+    with pytest.raises(ValueError, match="attn"):
+        TrainStep(ctx, SMALL, 2, 8, attn="flash")
+    assert len(ctx._owned) == owned
+
+
+def test_attn_bytes_is_what_the_attention_path_allocates(ctx):
+    def device_bytes():
+        return sum(b.nbytes for b in ctx._owned if isinstance(b, Buf))
+
+    with ctx.scope():
+        base = device_bytes()
+        fused = TrainStep(ctx, SMALL, 2, 8, attn="fused")
+        after_fused = device_bytes()
+        gemm = TrainStep(ctx, SMALL, 2, 8, attn="gemm")
+        assert after_fused - base - fused.attn_bytes == device_bytes() - after_fused - gemm.attn_bytes
 
 
 def test_c2_1_reference_matches_finite_difference(rng):
