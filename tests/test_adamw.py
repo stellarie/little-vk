@@ -103,7 +103,7 @@ def run_steps(ctx, case):
 
 
 @pytest.mark.parametrize("case", CASES.values(), ids=CASES.keys())
-def test_c3_1_three_steps_match_reference(ctx, case):
+def test_sc7_c3_1_three_steps_match_reference(ctx, case):
     run_steps(ctx, case)
 
 
@@ -145,7 +145,7 @@ def written_grads(step, rng, scale):
 
 
 @pytest.mark.parametrize("label,factor", [("above_clip", 0.25), ("below_clip", 4.0)])
-def test_c3_2_clip_scale_matches_reference(ctx, rng, label, factor):
+def test_sc8_c3_2_clip_scale_matches_reference(ctx, rng, label, factor):
     """eps = 1 keeps the update linear in the gradient, so the scale shows in the parameters."""
     with ctx.scope():
         step = TrainStep(ctx, SMALL, 2, 8)
@@ -330,7 +330,7 @@ def same_moments(a, b):
     return all(np.array_equal(a[k][n], b[k][n]) for k in ("m", "v") for n in a[k])
 
 
-def test_c6_1_state_round_trip(ctx, rng):
+def test_sc12_c6_1_state_round_trip(ctx, rng):
     """After three steps a new optimizer on the same parameters, with the loaded state, steps bit-equally."""
     batch, seq = 2, 8
     with ctx.scope():

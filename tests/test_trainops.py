@@ -391,7 +391,7 @@ BAD_REQUESTS = [
 
 
 @pytest.mark.parametrize("op,dims,message", BAD_REQUESTS, ids=[f"{r[0]}-{i}" for i, r in enumerate(BAD_REQUESTS)])
-def test_given_bad_op_when_record_then_value_error(op, dims, message):
+def test_sc3_given_bad_op_when_record_then_value_error(op, dims, message):
     """The check runs before any device call, so a missing command buffer proves nothing was recorded."""
     bufs = [None] * trainops.OPS[op].n_bufs if op in trainops.OPS else []
     with pytest.raises(ValueError, match=message):
@@ -404,7 +404,7 @@ def test_given_wrong_buffer_count_when_record_then_value_error():
 
 
 @pytest.mark.parametrize("op,build,args", PARAMS)
-def test_c1_1_op_matches_reference(ctx, rng, op, build, args):
+def test_sc1_c1_1_op_matches_reference(ctx, rng, op, build, args):
     dims, slots = build(rng, **args)
     got = run_op(ctx, op, dims, slots)
     for i, (s, g) in enumerate(zip(slots, got)):
@@ -415,7 +415,7 @@ def test_c1_1_op_matches_reference(ctx, rng, op, build, args):
 
 
 @pytest.mark.parametrize("op,build,args", PARAMS)
-def test_c1_2_padding_stays_unwritten(ctx, rng, op, build, args):
+def test_sc2_c1_2_padding_stays_unwritten(ctx, rng, op, build, args):
     dims, slots = build(rng, **args)
     got = run_op(ctx, op, dims, slots)
     for i, (s, g) in enumerate(zip(slots, got)):

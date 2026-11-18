@@ -91,7 +91,7 @@ def check_parity(ctx, dims, batch, seq, attn):
     ("odd_seq", SMALL, 3, 13),
     ("run_f", RUN_F, 8, 512),
 ])
-def test_c2_1_loss_and_grads_match_reference(ctx, label, dims, batch, seq, attn):
+def test_sc4_c2_1_loss_and_grads_match_reference(ctx, label, dims, batch, seq, attn):
     check_parity(ctx, dims, batch, seq, attn)
 
 
@@ -160,7 +160,7 @@ def test_c2_1_reference_matches_finite_difference(rng):
             assert abs(fd - grads[name][e]) <= FD_BOUND + 1e-5 * abs(fd), f"{name}{e}: fd {fd}, ref {grads[name][e]}"
 
 
-def test_c2_2_host_traffic_bound(ctx, rng, monkeypatch):
+def test_sc5_c2_2_host_traffic_bound(ctx, rng, monkeypatch):
     with ctx.scope():
         step = TrainStep(ctx, RUN_F, 8, 512)
         step.set_params(make_params(rng, step.shapes))
@@ -201,7 +201,7 @@ BAD_DIMS = {
 
 
 @pytest.mark.parametrize("dims,batch,seq,field", BAD_DIMS.values(), ids=BAD_DIMS.keys())
-def test_c2_3_rejects_bad_dims_before_allocation(ctx, dims, batch, seq, field):
+def test_sc6_c2_3_rejects_bad_dims_before_allocation(ctx, dims, batch, seq, field):
     owned = len(ctx._owned)
     with pytest.raises(ValueError, match=field):
         TrainStep(ctx, dims, batch, seq)
