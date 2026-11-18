@@ -203,6 +203,8 @@ BAD_DIMS = {
     "rows_times_hidden_past_grid": (replace(SMALL, hidden=1024, n_heads=8, ctx=1024), 16, 1024, "axpy"),
     "hidden_past_grid": (replace(SMALL, hidden=2 ** 21, n_heads=2 ** 14), 1, 1, "rmsnorm_bw_dg"),
     "ffn_past_grid": (replace(SMALL, ffn=2 ** 21), 2, 24, "gemm_f32"),
+    # Its logits take 17 GB, which is more than any device allows in one buffer. Every grid is inside 65535.
+    "logits_past_alloc": (replace(SMALL, vocab_size=65520, ctx=65520), 1, 65520, "per buffer"),
 }
 
 

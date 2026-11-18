@@ -149,17 +149,18 @@ class _Probe:
     """Stands in for a Ctx and its command buffer while a step records once to check its dimensions.
 
     It holds no device object. A dispatch grid of more than MAX_GRID workgroups in one dimension raises
-    ValueError, as an op recorder does. A pipeline is its name.
+    ValueError, as an op recorder does. `largest` is the size of the biggest buffer that it was asked for.
+    A pipeline is its name.
     """
 
     def __init__(self):
-        self.ctx = self
+        self.ctx, self.largest = self, 0
 
-    def buffer(self, nbytes: int) -> None:
-        return None
+    def buffer(self, nbytes: int, host: bool = False) -> None:
+        self.largest = max(self.largest, nbytes)
 
     def upload(self, arr: np.ndarray) -> None:
-        return None
+        self.buffer(arr.nbytes)
 
     def pipe(self, name: str) -> str:
         return name
@@ -187,8 +188,8 @@ class TrainStep:
 
     `params` and `grads` map the torch state_dict names to float32 device buffers of `shapes`.
     The loss is the mean over the batch * seq rows. `cmd` is the recorded command buffer. Dimensions
-    that the op recorders or a dispatch grid reject (65535 workgroups per dimension) raise ValueError
-    before any buffer is allocated.
+    that the op recorders or a dispatch grid reject (65535 workgroups per dimension), and any buffer
+    over `ctx.info["max_alloc"]` bytes, raise ValueError before any buffer is allocated.
 
     `attn` picks the causal attention: "gemm" runs it through the tiled GEMM kernels, with one row
     pass for the softmax and one for its backward, and keeps the probabilities of every block.
@@ -204,10 +205,13 @@ class TrainStep:
         self.dims, self.batch, self.seq = dims, batch, seq
         self.m = batch * seq
         self.shapes = _shapes(dims)
-        # The first pass records into a probe, so a dimension that an op recorder or a dispatch grid rejects
-        # raises ValueError before the device holds any buffer.
-        self.ctx = _Probe()
+        # The first pass records into a probe, so a dimension that an op recorder or a dispatch grid rejects,
+        # or a buffer over the device limit, raises ValueError before the device holds any buffer.
+        probe = self.ctx = _Probe()
         self._build()
+        if probe.largest > ctx.info["max_alloc"]:
+            raise ValueError(f"a buffer of {probe.largest} bytes is over the limit of "
+                             f"{ctx.info['max_alloc']} bytes per buffer")
         self.ctx = ctx
         self.cmd = self._build()
 

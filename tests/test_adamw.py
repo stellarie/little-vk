@@ -4,7 +4,7 @@ C3.1: after n steps every parameter matches the reference. C3.2: the clip scale 
 min(1, clip / (norm + 1e-6)). A3: loss and optimizer step together move at most 128 KiB each way.
 """
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pytest
@@ -454,6 +454,19 @@ def test_without_accumulate_there_is_no_accumulator_and_no_extra_buffer(ctx):
             assert not buf.read(np.float32, buf.nbytes // 4).any()
         with pytest.raises(ValueError, match="accumulate"):
             plain.accumulate_grads(1.0)
+
+
+@pytest.mark.parametrize("accumulate", [False, True], ids=["plain", "accumulate"])
+def test_a_parameter_past_the_grid_limit_raises_before_any_buffer(ctx, accumulate):
+    # embed.weight has 32800 * 512 = 16,793,600 elements: adamw and axpy need 65,600 workgroups for it. The
+    # step that TrainStep builds for it is small, because the batch is one sequence of 16 tokens.
+    dims = replace(SMALL, vocab_size=32800, hidden=512, n_layers=1, ffn=64, ctx=16)
+    with ctx.scope():
+        step = TrainStep(ctx, dims, 1, 16)
+        before = len(buffers_of(ctx))
+        with pytest.raises(ValueError, match=r"embed\.weight.*65535"):
+            DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8, accumulate=accumulate)
+        assert len(buffers_of(ctx)) == before
 
 
 @pytest.mark.parametrize("weights", [(0.5, 0.5), (0.25, 0.75), (1 / 3, 1 / 3, 1 / 3), (1.0,)],

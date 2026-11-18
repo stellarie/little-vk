@@ -11,10 +11,12 @@ import math
 import numpy as np
 
 from .trainops import record, sumsq_groups
-from .trainstep import TrainStep
+from .trainstep import TrainStep, _Probe
 
 # The same guard as torch's clip_grad_norm_, so a zero gradient does not divide by zero.
 CLIP_EPS = 1e-6
+# Placeholders for the push constants of one adamw record. Only n decides the grid.
+ADAMW_PROBE = {"lr": 0.0, "wd": 0.0, "scale": 1.0, "b1": 0.0, "b2": 0.0, "c1": 1.0, "c2": 1.0, "eps": 1.0}
 
 
 def _number(name: str, value, ok, why: str) -> float:
@@ -27,12 +29,27 @@ def _number(name: str, value, ok, why: str) -> float:
     return x
 
 
+def _check_grids(sizes: dict[str, int], accumulate: bool) -> None:
+    """Records each op that a parameter needs into a probe, so a size that an op rejects raises here."""
+    probe = _Probe()
+    for name, n in sizes.items():
+        try:
+            record(probe, "sumsq", [None] * 2, {"n": n})
+            record(probe, "adamw", [None] * 4, {"n": n, **ADAMW_PROBE})
+            if accumulate:
+                record(probe, "axpy", [None] * 2, {"n": n, "a": 1.0})
+        except ValueError as exc:
+            raise ValueError(f"parameter {name!r}: {exc}") from None
+
+
 class DeviceAdamW:
     """`step(lr, clip)` clips the gradients of `step.grads` to the norm `clip` and updates `step.params`.
 
     The moments `m` and `v` live on the device, one float32 buffer per parameter, zero at the start.
     `t` counts the steps. Weight decay applies to the parameters with ndim >= 2, as
-    train/model.py param_groups does. Everything is validated before a buffer exists.
+    train/model.py param_groups does. Everything is validated before a buffer exists, including the
+    size of each parameter: one that needs more than 65535 workgroups in an adamw or axpy dispatch
+    raises ValueError that names it.
 
     Each `norm()` and each `step()` submits one command buffer. The norm one is recorded once. The
     update one is recorded again by every step, because lr, the clip scale and the bias corrections
@@ -67,6 +84,9 @@ class DeviceAdamW:
         self.model, self.t = step, 0
         self.names = list(step.params)
         self.sizes = {n: math.prod(s) for n, s in step.shapes.items()}
+        # The moments and the accumulator need no byte check: each is as large as a parameter, and
+        # TrainStep has checked those. The partial sums take at most 256 bytes per parameter.
+        _check_grids(self.sizes, accumulate)
         self.m = {n: ctx.zeros(4 * k) for n, k in self.sizes.items()}
         self.v = {n: ctx.zeros(4 * k) for n, k in self.sizes.items()}
         self.acc = {n: ctx.zeros(4 * k) for n, k in self.sizes.items()} if accumulate else None
