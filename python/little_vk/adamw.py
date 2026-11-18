@@ -11,12 +11,19 @@ import math
 import numpy as np
 
 from .trainops import record, sumsq_groups
-from .trainstep import TrainStep, _Probe
+from .trainstep import F32_MAX, F32_MIN, TrainStep, _Probe
 
 # The same guard as torch's clip_grad_norm_, so a zero gradient does not divide by zero.
 CLIP_EPS = 1e-6
 # Placeholders for the push constants of one adamw record. Only n decides the grid.
 ADAMW_PROBE = {"lr": 0.0, "wd": 0.0, "scale": 1.0, "b1": 0.0, "b2": 0.0, "c1": 1.0, "c2": 1.0, "eps": 1.0}
+
+
+def _in_f32(x: float) -> bool:
+    return F32_MIN <= x <= F32_MAX
+
+
+_F32_WHY = f"a number in {F32_MIN:.3g}..{F32_MAX:.3g}"
 
 
 def _number(name: str, value, ok, why: str) -> float:
@@ -78,7 +85,7 @@ class DeviceAdamW:
             raise ValueError(f"betas={betas!r} must be two numbers") from None
         self.betas = (_number("beta1", b1, lambda x: 0 <= x < 1, "in [0, 1)"),
                       _number("beta2", b2, lambda x: 0 <= x < 1, "in [0, 1)"))
-        self.eps = _number("eps", eps, lambda x: x > 0, "a finite number above 0")
+        self.eps = _number("eps", eps, _in_f32, _F32_WHY)
 
         ctx = step.ctx
         self.model, self.t = step, 0
@@ -119,7 +126,7 @@ class DeviceAdamW:
     def accumulate_grads(self, weight: float) -> None:
         """Adds `weight * step.grads` to the accumulator in one submit."""
         self._need_accumulate()
-        weight = _number("weight", weight, lambda x: x > 0, "a finite number above 0")
+        weight = _number("weight", weight, _in_f32, _F32_WHY)
         if weight != self._acc_weight:
             # The weight is a push constant. A run uses one weight, so this records once.
             cmd = self._acc_cmd.begin()
@@ -151,6 +158,13 @@ class DeviceAdamW:
         """
         lr = _number("lr", lr, lambda x: x >= 0, "a finite number, at least 0")
         clip = _number("clip", clip, lambda x: x > 0, "a finite number above 0")
+        t = self.t + 1
+        (b1, b2), md = self.betas, self.model
+        c1, c2 = 1 - b1 ** t, 1 - b2 ** t
+        # The same constants as _adamw folds. A float32 lr can still push them past the float32 range.
+        for what, x in (("lr / (1 - beta1 ** t)", lr / c1), ("1 - lr * weight_decay", 1 - lr * self.weight_decay)):
+            if abs(x) > F32_MAX:
+                raise ValueError(f"{what}={x:.3g} is over the float32 range, lower lr={lr!r}")
         if self.acc is not None and not self._pending:
             raise ValueError("step needs gradients: call accumulate_grads first")
         norm = self.norm()
@@ -159,9 +173,6 @@ class DeviceAdamW:
                 self.clear_accumulated()
             raise FloatingPointError(f"the gradient norm is {norm}, no parameter was changed")
         scale = min(1.0, clip / (norm + CLIP_EPS))
-        t = self.t + 1
-        (b1, b2), md = self.betas, self.model
-        c1, c2 = 1 - b1 ** t, 1 - b2 ** t
         cmd = self._update_cmd.begin()
         for n in self.names:
             wd = self.weight_decay if len(md.shapes[n]) >= 2 else 0.0

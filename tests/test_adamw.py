@@ -272,6 +272,8 @@ BAD_ARGS = {
     "zero_eps": dict(eps=0.0),
     "nan_eps": dict(eps=float("nan")),
     "nan_decay": dict(weight_decay=float("nan")),
+    "eps_over_float32": dict(eps=1e39),
+    "eps_under_float32": dict(eps=1e-50),
 }
 
 
@@ -291,7 +293,9 @@ def test_a_step_that_is_not_a_trainstep_raises_value_error(ctx):
 
 
 @pytest.mark.parametrize("lr,clip", [(-1e-3, 1.0), (float("nan"), 1.0), (float("inf"), 1.0),
-                                     (1e-3, 0.0), (1e-3, -1.0), (1e-3, float("nan"))])
+                                     (1e-3, 0.0), (1e-3, -1.0), (1e-3, float("nan")),
+                                     # lr is a finite float32 but lr / (1 - beta1) is not.
+                                     (1e39, 1.0), (1e38, 1.0)])
 def test_bad_step_arguments_raise_value_error_and_leave_the_state(ctx, rng, lr, clip):
     with ctx.scope():
         step = TrainStep(ctx, SMALL, 2, 8)
@@ -301,6 +305,24 @@ def test_bad_step_arguments_raise_value_error_and_leave_the_state(ctx, rng, lr, 
         opt = DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8)
         with pytest.raises(ValueError):
             opt.step(lr, clip)
+        assert opt.t == 0
+        assert all(np.array_equal(step.get_params()[n], params[n]) for n in params)
+
+
+@pytest.mark.parametrize("weight_decay,lr,ok", [(1e30, 1e10, False), (0.1, 1e37, True)],
+                         ids=["decay_factor_over_float32", "update_constants_at_float32"])
+def test_the_folded_constants_must_fit_float32(ctx, rng, weight_decay, lr, ok):
+    with ctx.scope():
+        step = TrainStep(ctx, SMALL, 2, 8)
+        params = make_params(rng, step.shapes)
+        step.set_params(params)
+        written_grads(step, rng, 1.0)
+        opt = DeviceAdamW(step, weight_decay, BETAS, 1e-8)
+        if ok:
+            assert opt.step(lr, 1.0) > 0 and opt.t == 1
+            return
+        with pytest.raises(ValueError, match="float32"):
+            opt.step(lr, 1.0)
         assert opt.t == 0
         assert all(np.array_equal(step.get_params()[n], params[n]) for n in params)
 
@@ -548,7 +570,7 @@ def test_step_with_nothing_accumulated_raises_and_changes_nothing(ctx, rng):
         assert all(np.array_equal(step.get_params()[n], params[n]) for n in params)
 
 
-@pytest.mark.parametrize("weight", [0.0, -0.5, float("nan"), float("inf"), "x"])
+@pytest.mark.parametrize("weight", [0.0, -0.5, float("nan"), float("inf"), "x", 1e39, 1e-50])
 def test_bad_accumulate_weight_raises_value_error_and_adds_nothing(ctx, rng, weight):
     with ctx.scope():
         step = TrainStep(ctx, SMALL, 2, 8)

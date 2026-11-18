@@ -26,6 +26,8 @@ TILE = (64, 64, 8)
 # gemm_fp.comp reads K in steps of 16 without a bounds check, and the vec4 loads need 4.
 ALIGN = 16
 MAX_HEAD_DIM = 128
+# The positive normal float32 range. A push constant outside it overflows struct.pack or flushes to 0.
+F32_MIN, F32_MAX = (float(x) for x in (np.finfo(np.float32).tiny, np.finfo(np.float32).max))
 ATTN_MODES = ("auto", "gemm", "fused")
 # The most device memory that the GEMM attention may add before "auto" picks the fused kernels.
 ATTN_BUDGET_BYTES = 2 * 1024 ** 3
@@ -73,6 +75,8 @@ def _validate(d: Dims, batch: int, seq: int) -> None:
         if not ok:
             raise ValueError(what)
 
+    for name, v in (("eps", d.eps), ("rope_theta", d.rope_theta)):
+        need(F32_MIN <= v <= F32_MAX, f"{name}={v!r} must be a number in {F32_MIN:.3g}..{F32_MAX:.3g}")
     need(batch >= 1, f"batch={batch} must be at least 1")
     need(1 <= seq <= d.ctx, f"seq={seq} must be in 1..ctx={d.ctx}")
     need(d.n_layers >= 1, f"n_layers={d.n_layers} must be at least 1")

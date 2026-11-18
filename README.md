@@ -73,7 +73,7 @@ with Ctx() as ctx:
     norm = opt.step(lr=1e-3, clip=1.0)
 ```
 
-Per step the host sends the token ids and reads the losses. It sends the inputs, the targets, and a token-sorted index for the embedding gradient: 12 bytes per token plus 4 bytes per vocabulary entry. It reads one loss per token and the partial sums of the squared gradients, and computes the clip scale from them. A step takes three submits: one for `loss()`, one for the gradient norm, and one for the AdamW update.
+Per step the host sends the token ids and reads the losses. It sends the inputs, the targets, and a token-sorted index for the embedding gradient. That is 12 bytes per token, and 4 bytes for each of the vocabulary size plus 1 offsets. It reads one loss per token and the partial sums of the squared gradients, and computes the clip scale from them. A step takes three submits: one for `loss()`, one for the gradient norm, and one for the AdamW update.
 
 `DeviceAdamW.state_dict()` returns the step count `t` and the moments `m` and `v` as float32 arrays, one per parameter. `load_state_dict()` checks the keys, the names, the shapes, and `t` first, then writes them. It raises `ValueError` and changes nothing for a bad state. A new optimizer on the same parameters, with the loaded state, takes bit-equal steps.
 
