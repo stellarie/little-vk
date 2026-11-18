@@ -197,15 +197,38 @@ BAD_DIMS = {
     "seq_past_ctx": (SMALL, 2, SMALL.ctx + 1, "seq"),
     "no_batch": (SMALL, 0, 24, "batch"),
     "no_seq": (SMALL, 2, 0, "seq"),
+    # Dims that pass _validate and fail in an op recorder or a dispatch grid: 65535 workgroups per dimension.
+    "vocab_past_grid": (replace(SMALL, vocab_size=65552), 2, 24, "embed_scatter"),
+    "rows_past_grid": (replace(SMALL, ctx=32776), 2, 32776, "embed_rows"),
+    "rows_times_hidden_past_grid": (replace(SMALL, hidden=1024, n_heads=8, ctx=1024), 16, 1024, "axpy"),
+    "hidden_past_grid": (replace(SMALL, hidden=2 ** 21, n_heads=2 ** 14), 1, 1, "rmsnorm_bw_dg"),
+    "ffn_past_grid": (replace(SMALL, ffn=2 ** 21), 2, 24, "gemm_f32"),
 }
 
 
 @pytest.mark.parametrize("dims,batch,seq,field", BAD_DIMS.values(), ids=BAD_DIMS.keys())
-def test_sc6_c2_3_rejects_bad_dims_before_allocation(ctx, dims, batch, seq, field):
-    owned = len(ctx._owned)
+def test_sc6_c2_3_rejects_bad_dims_before_allocation(ctx, monkeypatch, dims, batch, seq, field):
+    owned, made = len(ctx._owned), []
+    init = Buf.__init__
+
+    def counting_init(self, *args, **kwargs):
+        made.append(args)
+        init(self, *args, **kwargs)
+
+    monkeypatch.setattr(Buf, "__init__", counting_init)
     with pytest.raises(ValueError, match=field):
         TrainStep(ctx, dims, batch, seq)
+    assert not made, f"{len(made)} device buffers were allocated"
     assert len(ctx._owned) == owned
+
+
+@pytest.mark.parametrize("dims,batch,seq", [
+    (replace(SMALL, vocab_size=65520), 1, 8),
+    (replace(SMALL, ctx=65535), 1, 65535),
+], ids=["vocab_at_grid", "rows_at_grid"])
+def test_dims_at_the_grid_limit_are_accepted(ctx, dims, batch, seq):
+    with ctx.scope():
+        TrainStep(ctx, dims, batch, seq)
 
 
 def test_params_round_trip_and_reject_bad_input(ctx, rng):

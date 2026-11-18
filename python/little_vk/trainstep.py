@@ -145,11 +145,50 @@ def _resolve_attn(ctx: Ctx, d: Dims, batch: int, seq: int, attn: str) -> str:
     return "gemm" if blocker is None and fits else "fused"
 
 
+class _Probe:
+    """Stands in for a Ctx and its command buffer while a step records once to check its dimensions.
+
+    It holds no device object. A dispatch grid of more than MAX_GRID workgroups in one dimension raises
+    ValueError, as an op recorder does. A pipeline is its name.
+    """
+
+    def __init__(self):
+        self.ctx = self
+
+    def buffer(self, nbytes: int) -> None:
+        return None
+
+    def upload(self, arr: np.ndarray) -> None:
+        return None
+
+    def pipe(self, name: str) -> str:
+        return name
+
+    def cmd(self) -> "_Probe":
+        return self
+
+    def begin(self) -> "_Probe":
+        return self
+
+    def barrier(self) -> "_Probe":
+        return self
+
+    def end(self) -> "_Probe":
+        return self
+
+    def dispatch(self, pipe: str, bufs, push: bytes, grid, offsets=None) -> "_Probe":
+        if max(grid) > MAX_GRID:
+            raise ValueError(f"{pipe}: the grid {tuple(grid)} needs more than {MAX_GRID} workgroups in one dimension")
+        return self
+
+
 class TrainStep:
     """`loss(tokens)` runs the step and leaves every parameter gradient in `grads`.
 
     `params` and `grads` map the torch state_dict names to float32 device buffers of `shapes`.
-    The loss is the mean over the batch * seq rows. `cmd` is the recorded command buffer.
+    The loss is the mean over the batch * seq rows. `cmd` is the recorded command buffer. Dimensions
+    that the op recorders or a dispatch grid reject (65535 workgroups per dimension) raise ValueError
+    before any buffer is allocated.
 
     `attn` picks the causal attention: "gemm" runs it through the tiled GEMM kernels, with one row
     pass for the softmax and one for its backward, and keeps the probabilities of every block.
@@ -162,13 +201,21 @@ class TrainStep:
         _validate(dims, batch, seq)
         self.attn = _resolve_attn(ctx, dims, batch, seq, attn)
         self.attn_bytes = 4 * _attn_floats(self.attn, dims, batch, seq)
-        self.ctx, self.dims, self.batch, self.seq = ctx, dims, batch, seq
+        self.dims, self.batch, self.seq = dims, batch, seq
         self.m = batch * seq
         self.shapes = _shapes(dims)
+        # The first pass records into a probe, so a dimension that an op recorder or a dispatch grid rejects
+        # raises ValueError before the device holds any buffer.
+        self.ctx = _Probe()
+        self._build()
+        self.ctx = ctx
+        self.cmd = self._build()
+
+    def _build(self):
         self.params = {n: self._floats(*s) for n, s in self.shapes.items()}
         self.grads = {n: self._floats(*s) for n, s in self.shapes.items()}
         self._alloc()
-        self.cmd = self._record()
+        return self._record()
 
     def _floats(self, *shape: int) -> Buf:
         return self.ctx.buffer(4 * math.prod(shape))
