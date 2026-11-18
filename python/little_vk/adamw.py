@@ -37,12 +37,23 @@ class DeviceAdamW:
     Each `norm()` and each `step()` submits one command buffer. The norm one is recorded once. The
     update one is recorded again by every step, because lr, the clip scale and the bias corrections
     are push constants and change each time.
+
+    `state_dict()` reads `t`, `m` and `v` to the host. `load_state_dict()` checks them whole, then
+    writes them, so a bad state changes nothing.
+
+    With `accumulate=True` the optimizer owns one zero buffer per parameter, the accumulator.
+    `accumulate_grads(weight)` adds `weight * step.grads` to it in one submit. `norm()` and `step()`
+    then read the accumulator, and `step()` empties it in the same submit as the update. The caller
+    sets the weights so that they sum to 1, which makes the accumulator the mean gradient. With
+    `accumulate=False` there is no accumulator and nothing else changes.
     """
 
     def __init__(self, step: TrainStep, weight_decay: float, betas: tuple[float, float] = (0.9, 0.95),
-                 eps: float = 1e-8):
+                 eps: float = 1e-8, accumulate: bool = False):
         if not isinstance(step, TrainStep):
             raise ValueError(f"step must be a TrainStep, got {type(step).__name__}")
+        if not isinstance(accumulate, bool):
+            raise ValueError(f"accumulate={accumulate!r} must be True or False")
         self.weight_decay = _number("weight_decay", weight_decay, lambda x: x >= 0, "a finite number, at least 0")
         try:
             b1, b2 = betas
@@ -58,7 +69,12 @@ class DeviceAdamW:
         self.sizes = {n: math.prod(s) for n, s in step.shapes.items()}
         self.m = {n: ctx.zeros(4 * k) for n, k in self.sizes.items()}
         self.v = {n: ctx.zeros(4 * k) for n, k in self.sizes.items()}
-        self.nbytes = sum(b.nbytes for b in (*self.m.values(), *self.v.values()))
+        self.acc = {n: ctx.zeros(4 * k) for n, k in self.sizes.items()} if accumulate else None
+        self._grads = self.acc if accumulate else step.grads
+        self.nbytes = sum(b.nbytes for b in (*self.m.values(), *self.v.values(), *(self.acc or {}).values()))
+        # Passes added since the last step, and the weight that _acc_cmd was recorded with.
+        self._pending, self._acc_weight = 0, None
+        self._acc_cmd = ctx.cmd() if accumulate else None
         self._groups = {n: sumsq_groups(k) for n, k in self.sizes.items()}
         self._partial = {n: ctx.buffer(4 * g) for n, g in self._groups.items()}
         self._slots = sum(self._groups.values())
@@ -69,12 +85,37 @@ class DeviceAdamW:
     def _record_norm(self):
         cmd = self.model.ctx.cmd().begin()
         for n in self.names:
-            record(cmd, "sumsq", [self.model.grads[n], self._partial[n]], {"n": self.sizes[n]})
+            record(cmd, "sumsq", [self._grads[n], self._partial[n]], {"n": self.sizes[n]})
         at = 0
         for n in self.names:
             cmd.copy_to_host(self._partial[n], self._host, 4 * self._groups[n], 0, at)
             at += 4 * self._groups[n]
         return cmd.end()
+
+    def _need_accumulate(self) -> None:
+        if self.acc is None:
+            raise ValueError("accumulate_grads needs DeviceAdamW(..., accumulate=True)")
+
+    def accumulate_grads(self, weight: float) -> None:
+        """Adds `weight * step.grads` to the accumulator in one submit."""
+        self._need_accumulate()
+        weight = _number("weight", weight, lambda x: x > 0, "a finite number above 0")
+        if weight != self._acc_weight:
+            # The weight is a push constant. A run uses one weight, so this records once.
+            cmd = self._acc_cmd.begin()
+            for n in self.names:
+                record(cmd, "axpy", [self.model.grads[n], self.acc[n]], {"n": self.sizes[n], "a": weight})
+            cmd.end()
+            self._acc_weight = weight
+        self._acc_cmd.submit()
+        self._pending += 1
+
+    def clear_accumulated(self) -> None:
+        """Drops the accumulated gradients. `step()` does this itself after the update."""
+        self._need_accumulate()
+        for b in self.acc.values():
+            b.fill(0)
+        self._pending = 0
 
     def norm(self) -> float:
         """The L2 norm of every gradient together. The partial sums are added in float64."""
@@ -83,11 +124,19 @@ class DeviceAdamW:
         return math.sqrt(float(sums.astype(np.float64).sum()))
 
     def step(self, lr: float, clip: float) -> float:
-        """Clips to `clip`, applies one AdamW step with learning rate `lr`, and returns the norm before the clip."""
+        """Clips to `clip`, applies one AdamW step with learning rate `lr`, and returns the norm before the clip.
+
+        With an accumulator the step needs at least one `accumulate_grads` call (ValueError otherwise)
+        and leaves the accumulator empty, also when it raises FloatingPointError.
+        """
         lr = _number("lr", lr, lambda x: x >= 0, "a finite number, at least 0")
         clip = _number("clip", clip, lambda x: x > 0, "a finite number above 0")
+        if self.acc is not None and not self._pending:
+            raise ValueError("step needs gradients: call accumulate_grads first")
         norm = self.norm()
         if not math.isfinite(norm):
+            if self.acc is not None:
+                self.clear_accumulated()
             raise FloatingPointError(f"the gradient norm is {norm}, no parameter was changed")
         scale = min(1.0, clip / (norm + CLIP_EPS))
         t = self.t + 1
@@ -96,9 +145,52 @@ class DeviceAdamW:
         cmd = self._update_cmd.begin()
         for n in self.names:
             wd = self.weight_decay if len(md.shapes[n]) >= 2 else 0.0
-            record(cmd, "adamw", [md.params[n], md.grads[n], self.m[n], self.v[n]],
+            record(cmd, "adamw", [md.params[n], self._grads[n], self.m[n], self.v[n]],
                    {"n": self.sizes[n], "lr": lr, "wd": wd, "scale": scale, "b1": b1, "b2": b2,
                     "c1": c1, "c2": c2, "eps": self.eps})
+        if self.acc is not None:
+            # acc += -1 * acc is exactly 0 for a finite acc. It costs no submit, where Buf.fill costs
+            # one per parameter. Each thread reads and writes its own element, so the alias is safe.
+            cmd.barrier()
+            for n in self.names:
+                record(cmd, "axpy", [self.acc[n], self.acc[n]], {"n": self.sizes[n], "a": -1.0})
         cmd.end().submit()
-        self.t = t
+        self.t, self._pending = t, 0
         return norm
+
+    def state_dict(self) -> dict:
+        """`t` and the moments `m` and `v`, as float32 arrays with the shape of each parameter."""
+        if self._pending:
+            raise ValueError("gradients are accumulated and not yet stepped; call step or clear_accumulated first")
+        shapes = self.model.shapes
+        return {"t": self.t,
+                **{key: {n: b.read(np.float32, self.sizes[n]).reshape(shapes[n])
+                         for n, b in getattr(self, key).items()} for key in ("m", "v")}}
+
+    def load_state_dict(self, sd: dict) -> None:
+        """Sets `t`, `m` and `v` from a `state_dict()`. A bad state raises ValueError and changes nothing."""
+        if not isinstance(sd, dict) or sd.keys() != {"t", "m", "v"}:
+            got = sorted(sd) if isinstance(sd, dict) else type(sd).__name__
+            raise ValueError(f"state must be a dict with the keys m, t, v, got {got}")
+        t, shapes = sd["t"], self.model.shapes
+        if isinstance(t, bool) or not isinstance(t, (int, np.integer)) or t < 0:
+            raise ValueError(f"t={t!r} must be an integer, at least 0")
+        arrays = {}
+        for key in ("m", "v"):
+            moments = sd[key]
+            if not isinstance(moments, dict):
+                raise ValueError(f"{key} must be a dict of arrays, got {type(moments).__name__}")
+            missing, extra = shapes.keys() - moments.keys(), moments.keys() - shapes.keys()
+            if missing or extra:
+                raise ValueError(f"{key} has the wrong names: missing {sorted(missing)}, unknown {sorted(extra)}")
+            for n, a in moments.items():
+                try:
+                    x = np.asarray(a, dtype=np.float32)
+                except (TypeError, ValueError):
+                    raise ValueError(f"{key}[{n!r}] must hold numbers") from None
+                if x.shape != shapes[n]:
+                    raise ValueError(f"{key}[{n!r}] is {x.shape}, expected {shapes[n]}")
+                arrays[key, n] = x
+        for (key, n), x in arrays.items():
+            getattr(self, key)[n].write(x)
+        self.t = int(t)

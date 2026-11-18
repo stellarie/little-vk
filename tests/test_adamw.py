@@ -317,3 +317,324 @@ def test_a_non_finite_gradient_stops_the_step_before_any_write(ctx, rng):
             opt.step(1e-3, 1.0)
         assert opt.t == 0
         assert all(np.array_equal(step.get_params()[n], params[n]) for n in params)
+
+
+def moments(opt):
+    """The moments of `opt` read from the device, by name."""
+    shapes = opt.model.shapes
+    return {k: {n: b.read(np.float32, opt.sizes[n]).reshape(shapes[n]) for n, b in getattr(opt, k).items()}
+            for k in ("m", "v")}
+
+
+def same_moments(a, b):
+    return all(np.array_equal(a[k][n], b[k][n]) for k in ("m", "v") for n in a[k])
+
+
+def test_c6_1_state_round_trip(ctx, rng):
+    """After three steps a new optimizer on the same parameters, with the loaded state, steps bit-equally."""
+    batch, seq = 2, 8
+    with ctx.scope():
+        step = TrainStep(ctx, SMALL, batch, seq)
+        step.set_params(make_params(rng, step.shapes))
+        opt = DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8)
+        for lr in LRS:
+            step.loss(make_tokens(rng, SMALL, batch, seq))
+            opt.step(lr, 0.5)
+        sd = opt.state_dict()
+        assert sd.keys() == {"t", "m", "v"} and sd["t"] == 3 and isinstance(sd["t"], int)
+        for key in ("m", "v"):
+            assert list(sd[key]) == opt.names
+            for n, a in sd[key].items():
+                assert a.dtype == np.float32 and a.shape == step.shapes[n], (key, n)
+        assert any(a.any() for a in sd["m"].values()) and any(a.any() for a in sd["v"].values())
+
+        other = TrainStep(ctx, SMALL, batch, seq)
+        other.set_params(step.get_params())
+        again = DeviceAdamW(other, WEIGHT_DECAY, BETAS, 1e-8)
+        again.load_state_dict(sd)
+        assert again.t == opt.t == 3
+        assert same_moments(moments(again), moments(opt))
+
+        tokens = make_tokens(rng, SMALL, batch, seq)
+        step.loss(tokens)
+        other.loss(tokens)
+        assert again.step(1e-3, 0.5) == opt.step(1e-3, 0.5)
+        got, want = other.get_params(), step.get_params()
+        assert all(np.array_equal(got[n], want[n]) for n in want)
+        assert again.t == opt.t == 4 and same_moments(moments(again), moments(opt))
+
+
+def test_state_dict_is_a_copy_of_the_device_state(ctx, rng):
+    with ctx.scope():
+        step = TrainStep(ctx, SMALL, 2, 8)
+        opt = DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8)
+        written_grads(step, rng, 1.0)
+        opt.step(1e-3, 1.0)
+        sd = opt.state_dict()
+        for a in (*sd["m"].values(), *sd["v"].values()):
+            a[...] = 7.0
+        assert not any((b == 7.0).any() for b in moments(opt)["m"].values())
+
+
+def bad_states():
+    def drop(d, name):
+        return {n: a for n, a in d.items() if n != name}
+
+    def swap(sd, key, name, value):
+        return {**sd, key: {**sd[key], name: value}}
+
+    first = "blocks.0.attn.qkv.weight"
+    return {
+        "not_a_dict": lambda sd: list(sd),
+        "missing_t": lambda sd: drop(sd, "t"),
+        "missing_v": lambda sd: drop(sd, "v"),
+        "extra_key": lambda sd: {**sd, "kind": "vkstep"},
+        "negative_t": lambda sd: {**sd, "t": -1},
+        "float_t": lambda sd: {**sd, "t": 2.0},
+        "bool_t": lambda sd: {**sd, "t": True},
+        "string_t": lambda sd: {**sd, "t": "3"},
+        "m_is_a_list": lambda sd: {**sd, "m": list(sd["m"].values())},
+        "missing_m_name": lambda sd: {**sd, "m": drop(sd["m"], first)},
+        "missing_v_name": lambda sd: {**sd, "v": drop(sd["v"], "norm.weight")},
+        "extra_m_name": lambda sd: swap(sd, "m", "blocks.9.extra", np.zeros(4, np.float32)),
+        "wrong_m_shape": lambda sd: swap(sd, "m", first, np.zeros(sd["m"][first].size, np.float32)),
+        # The first m is valid, so a check made while writing would change it before it finds this.
+        "wrong_v_shape": lambda sd: swap(sd, "v", "norm.weight", np.zeros(3, np.float32)),
+        "not_numbers": lambda sd: swap(sd, "v", "norm.weight", np.full(sd["v"]["norm.weight"].shape, "a")),
+    }
+
+
+@pytest.mark.parametrize("name", bad_states().keys())
+def test_bad_state_raises_value_error_and_writes_nothing(ctx, rng, name):
+    with ctx.scope():
+        step = TrainStep(ctx, SMALL, 2, 8)
+        opt = DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8)
+        written_grads(step, rng, 1.0)
+        opt.step(1e-3, 1.0)
+        sd = opt.state_dict()
+        before, t = moments(opt), opt.t
+        fresh = DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8)
+        # The loaded values differ from the device values, so a partial write shows.
+        good = {"t": 5, "m": {n: a + 1 for n, a in sd["m"].items()}, "v": {n: a + 1 for n, a in sd["v"].items()}}
+        with pytest.raises(ValueError):
+            fresh.load_state_dict(bad_states()[name](good))
+        assert fresh.t == 0 and not any(a.any() for k in ("m", "v") for a in moments(fresh)[k].values())
+        assert opt.t == t and same_moments(moments(opt), before)
+
+
+def test_load_accepts_float64_arrays_of_the_right_shape(ctx, rng):
+    with ctx.scope():
+        step = TrainStep(ctx, SMALL, 2, 8)
+        opt = DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8)
+        sd = {"t": 0, "m": {n: np.full(s, 0.25) for n, s in step.shapes.items()},
+              "v": {n: np.full(s, 0.5) for n, s in step.shapes.items()}}
+        opt.load_state_dict(sd)
+        got = opt.state_dict()
+        assert all((a == 0.25).all() and a.dtype == np.float32 for a in got["m"].values())
+        assert all((a == 0.5).all() for a in got["v"].values())
+
+
+def buffers_of(ctx):
+    return [o for o in ctx._owned if isinstance(o, Buf)]
+
+
+def test_without_accumulate_there_is_no_accumulator_and_no_extra_buffer(ctx):
+    with ctx.scope():
+        step = TrainStep(ctx, SMALL, 2, 8)
+        before = len(buffers_of(ctx))
+        plain = DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8)
+        plain_buffers = len(buffers_of(ctx)) - before
+        acc = DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8, accumulate=True)
+        acc_buffers = len(buffers_of(ctx)) - before - plain_buffers
+        assert plain.acc is None and plain.nbytes == 2 * sum(b.nbytes for b in step.params.values())
+        assert acc_buffers == plain_buffers + len(step.params)
+        assert acc.acc.keys() == step.params.keys()
+        assert acc.nbytes == 3 * sum(b.nbytes for b in step.params.values())
+        for buf in acc.acc.values():
+            assert not buf.read(np.float32, buf.nbytes // 4).any()
+        with pytest.raises(ValueError, match="accumulate"):
+            plain.accumulate_grads(1.0)
+
+
+@pytest.mark.parametrize("weights", [(0.5, 0.5), (0.25, 0.75), (1 / 3, 1 / 3, 1 / 3), (1.0,)],
+                         ids=["halves", "quarters", "thirds", "one"])
+def test_accumulated_weights_that_sum_to_one_give_the_plain_step(ctx, rng, weights):
+    """The same gradient in every pass: the accumulated mean is the gradient up to float32 rounding."""
+    with ctx.scope():
+        step = TrainStep(ctx, SMALL, 2, 8)
+        params = make_params(rng, step.shapes)
+        step.set_params(params)
+        written_grads(step, rng, 0.05)
+        clip = 0.5 * global_norm({n: step.grads[n].read(np.float32, math.prod(s)).astype(np.float64)
+                                  for n, s in step.shapes.items()})
+        plain = DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8)
+        want_norm = plain.step(1e-3, clip)
+        want = step.get_params()
+        step.set_params(params)
+        opt = DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8, accumulate=True)
+        for w in weights:
+            opt.accumulate_grads(w)
+        assert abs(opt.norm() - want_norm) <= 1e-6 * want_norm
+        assert abs(opt.step(1e-3, clip) - want_norm) <= 1e-6 * want_norm
+        got = step.get_params()
+        assert max(rms_rel_err(got[n], want[n]) for n in want) <= 1e-6
+        assert opt.t == 1
+
+
+def test_accumulated_passes_with_different_gradients_add_by_weight(ctx, rng):
+    with ctx.scope():
+        step = TrainStep(ctx, SMALL, 2, 8)
+        params = make_params(rng, step.shapes)
+        step.set_params(params)
+        opt = DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8, accumulate=True)
+        first = written_grads(step, rng, 0.05)
+        opt.accumulate_grads(0.25)
+        second = written_grads(step, rng, 0.05)
+        opt.accumulate_grads(0.75)
+        mean = {n: 0.25 * first[n] + 0.75 * second[n] for n in first}
+        assert abs(opt.norm() - global_norm(mean)) <= 1e-6 * global_norm(mean)
+        want_p = widen(params)
+        want_norm = RefAdamW(step.shapes, WEIGHT_DECAY, BETAS, 1e-8).step(want_p, mean, 1e-3, 1.0)
+        assert abs(opt.step(1e-3, 1.0) - want_norm) <= 1e-6 * want_norm
+        worst_error(step, want_p)
+
+
+def test_the_step_empties_the_accumulator(ctx, rng):
+    with ctx.scope():
+        step = TrainStep(ctx, SMALL, 2, 8)
+        step.set_params(make_params(rng, step.shapes))
+        opt = DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8, accumulate=True)
+        written_grads(step, rng, 1.0)
+        opt.accumulate_grads(1.0)
+        assert any(b.read(np.float32, opt.sizes[n]).any() for n, b in opt.acc.items())
+        opt.step(1e-3, 1.0)
+        assert all(not b.read(np.float32, opt.sizes[n]).any() for n, b in opt.acc.items())
+        before = step.get_params()
+        with pytest.raises(ValueError, match="accumulate"):
+            opt.step(1e-3, 1.0)
+        assert opt.t == 1
+        assert all(np.array_equal(step.get_params()[n], before[n]) for n in before)
+        # A second cycle starts from zero, so its norm is that of its own gradient alone.
+        written_grads(step, rng, 1.0)
+        opt.accumulate_grads(1.0)
+        norm = opt.norm()
+        assert abs(norm - global_norm({n: step.grads[n].read(np.float32, math.prod(s)).astype(np.float64)
+                                       for n, s in step.shapes.items()})) <= 1e-6 * norm
+
+
+def test_step_with_nothing_accumulated_raises_and_changes_nothing(ctx, rng):
+    with ctx.scope():
+        step = TrainStep(ctx, SMALL, 2, 8)
+        params = make_params(rng, step.shapes)
+        step.set_params(params)
+        written_grads(step, rng, 1.0)
+        opt = DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8, accumulate=True)
+        with pytest.raises(ValueError, match="accumulate_grads"):
+            opt.step(1e-3, 1.0)
+        assert opt.t == 0
+        assert all(np.array_equal(step.get_params()[n], params[n]) for n in params)
+
+
+@pytest.mark.parametrize("weight", [0.0, -0.5, float("nan"), float("inf"), "x"])
+def test_bad_accumulate_weight_raises_value_error_and_adds_nothing(ctx, rng, weight):
+    with ctx.scope():
+        step = TrainStep(ctx, SMALL, 2, 8)
+        written_grads(step, rng, 1.0)
+        opt = DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8, accumulate=True)
+        with pytest.raises(ValueError):
+            opt.accumulate_grads(weight)
+        assert all(not b.read(np.float32, opt.sizes[n]).any() for n, b in opt.acc.items())
+        with pytest.raises(ValueError, match="accumulate_grads"):
+            opt.step(1e-3, 1.0)
+
+
+def test_a_bad_lr_keeps_the_accumulated_gradients(ctx, rng):
+    with ctx.scope():
+        step = TrainStep(ctx, SMALL, 2, 8)
+        step.set_params(make_params(rng, step.shapes))
+        grads = written_grads(step, rng, 1.0)
+        opt = DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8, accumulate=True)
+        opt.accumulate_grads(1.0)
+        with pytest.raises(ValueError):
+            opt.step(-1.0, 1.0)
+        assert abs(opt.norm() - global_norm(grads)) <= 1e-6 * global_norm(grads)
+        opt.step(1e-3, 1.0)
+        assert opt.t == 1
+
+
+def test_a_non_finite_accumulated_gradient_stops_the_step_and_empties_the_accumulator(ctx, rng):
+    with ctx.scope():
+        step = TrainStep(ctx, SMALL, 2, 8)
+        params = make_params(rng, step.shapes)
+        step.set_params(params)
+        written_grads(step, rng, 1.0)
+        step.grads["norm.weight"].write(np.full(SMALL.hidden, np.nan, np.float32))
+        opt = DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8, accumulate=True)
+        opt.accumulate_grads(1.0)
+        with pytest.raises(FloatingPointError):
+            opt.step(1e-3, 1.0)
+        assert opt.t == 0
+        assert all(np.array_equal(step.get_params()[n], params[n]) for n in params)
+        assert all(not b.read(np.float32, opt.sizes[n]).any() for n, b in opt.acc.items())
+        with pytest.raises(ValueError, match="accumulate_grads"):
+            opt.step(1e-3, 1.0)
+
+
+def test_clear_accumulated_drops_the_pending_gradients(ctx, rng):
+    with ctx.scope():
+        step = TrainStep(ctx, SMALL, 2, 8)
+        written_grads(step, rng, 1.0)
+        opt = DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8, accumulate=True)
+        opt.accumulate_grads(1.0)
+        opt.clear_accumulated()
+        assert all(not b.read(np.float32, opt.sizes[n]).any() for n, b in opt.acc.items())
+        with pytest.raises(ValueError, match="accumulate_grads"):
+            opt.step(1e-3, 1.0)
+
+
+def test_state_dict_refuses_while_gradients_are_pending(ctx, rng):
+    with ctx.scope():
+        step = TrainStep(ctx, SMALL, 2, 8)
+        written_grads(step, rng, 1.0)
+        opt = DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8, accumulate=True)
+        opt.accumulate_grads(1.0)
+        with pytest.raises(ValueError, match="accumulated"):
+            opt.state_dict()
+
+
+def test_accumulating_costs_one_submit_a_pass_and_the_step_keeps_its_two(ctx, rng, monkeypatch):
+    with ctx.scope():
+        step = TrainStep(ctx, SMALL, 2, 8)
+        step.set_params(make_params(rng, step.shapes))
+        written_grads(step, rng, 1.0)
+        opt = DeviceAdamW(step, WEIGHT_DECAY, BETAS, 1e-8, accumulate=True)
+        calls = {"submit": 0, "write": 0, "fill": 0, "device_read": 0}
+        submit, write, fill, read = Cmd.submit, Buf.write, Buf.fill, Buf.read
+
+        def counted_submit(self, wait=True):
+            calls["submit"] += 1
+            return submit(self, wait)
+
+        def counted_write(self, arr, offset=0):
+            calls["write"] += 1
+            return write(self, arr, offset)
+
+        def counted_fill(self, value=0):
+            calls["fill"] += 1
+            return fill(self, value)
+
+        def counted_read(self, dtype, count, offset=0):
+            calls["device_read"] += not self.host
+            return read(self, dtype, count, offset)
+
+        monkeypatch.setattr(Cmd, "submit", counted_submit)
+        monkeypatch.setattr(Buf, "write", counted_write)
+        monkeypatch.setattr(Buf, "fill", counted_fill)
+        monkeypatch.setattr(Buf, "read", counted_read)
+        opt.accumulate_grads(0.5)
+        assert calls == {"submit": 1, "write": 0, "fill": 0, "device_read": 0}
+        opt.accumulate_grads(0.5)
+        assert calls["submit"] == 2
+        opt.step(1e-3, 1.0)
+        monkeypatch.undo()
+        assert calls == {"submit": 4, "write": 0, "fill": 0, "device_read": 0}

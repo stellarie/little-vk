@@ -75,6 +75,12 @@ with Ctx() as ctx:
 
 Per step the host sends the token ids and reads the losses. It sends the inputs, the targets, and a token-sorted index for the embedding gradient: 12 bytes per token plus 4 bytes per vocabulary entry. It reads one loss per token and the partial sums of the squared gradients, and computes the clip scale from them. A step takes three submits: one for `loss()`, one for the gradient norm, and one for the AdamW update.
 
+`DeviceAdamW.state_dict()` returns the step count `t` and the moments `m` and `v` as float32 arrays, one per parameter. `load_state_dict()` checks the keys, the names, the shapes, and `t` first, then writes them. It raises `ValueError` and changes nothing for a bad state. A new optimizer on the same parameters, with the loaded state, takes bit-equal steps.
+
+`DeviceAdamW(step, ..., accumulate=True)` adds one zero buffer per parameter, the size of the parameters (30.8 MB for run F). Call `step.loss(tokens)` for each pass, then `opt.accumulate_grads(weight)`. Weights that sum to 1 make the accumulator the mean gradient.
+
+`opt.step(lr, clip)` clips and updates from the accumulator. It empties the accumulator in the same submit as the update. A pass costs two submits: `loss()` and `accumulate_grads`. The step keeps its two submits. `step()` raises `ValueError` when no pass added a gradient. With `accumulate=False` the optimizer has no extra buffer and makes no extra submit.
+
 The attention runs through the GEMM kernels (`attn="gemm"`) or through three fused kernels (`attn="fused"`). `attn="auto"` takes the GEMM path when it can run and its buffers fit in 2 GiB. `tests/test_trainstep.py` and `tests/test_adamw.py` check the loss, the gradients, and the optimizer against a float64 reference. They also count the host bytes.
 
 ### Benchmark
@@ -124,8 +130,8 @@ For comparison, these numbers come from 2026-11-17 on the same machine, for the 
 - The GEMM attention keeps the T x T probabilities of every layer. That is 499 MB at 8 x 512 for run F, 998 MB at 16 x 512, and 1.94 GB at 8 x 1024. `attn="auto"` takes the fused kernels in three cases. The GEMM attention buffers need more than 2 GiB. The head dimension is not a multiple of 16. One score buffer exceeds the device allocation limit.
 - The fused kernels keep only the log-sum-exp of each row. They run about 15 times slower than the GEMM attention at run F. At 16 x 1024, `auto` picks them, and one step took about 11.7 s.
 - `attn="gemm"` raises `ValueError` when the GEMM attention cannot run. It does not apply the 2 GiB budget.
-- `DeviceAdamW` has no `state_dict`. You cannot save or load the moments and the step count.
-- `train/train.py --matmul vkstep` uses the device step for run F only. It ignores `--micro` and cannot `--resume`.
+- `DeviceAdamW.state_dict()` raises `ValueError` while accumulated gradients wait for a step. `load_state_dict()` does not check that the values are finite.
+- `train/train.py --matmul vkstep` uses the device step for run F only. `--micro` sets the sequences per device pass and defaults to the whole batch. `--resume` works only from a checkpoint that `--matmul vkstep` wrote.
 - `attn_decode` accepts a KV length from 1 to 512. The Python wrapper raises `ValueError` before dispatch for any other length.
 - `attn_decode` and `argmax` need a subgroup size of 32 or more. `Ctx.pipe` requests it through subgroup size control. Pipeline creation fails with an error when the device cannot provide it.
 - The benchmarks that report GPU load take it from typeperf on Windows and from DRM fdinfo on Linux. DRM fdinfo needs the amdgpu driver. `bench/train_step_dev.py` reports no GPU load.
