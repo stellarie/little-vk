@@ -20,7 +20,11 @@
 #define TM 4
 #endif
 #ifndef BK
+#ifdef PK_F16
+#define BK 32
+#else
 #define BK 16
+#endif
 #endif
 #define TN 4
 #define NT ((BM / TM) * (BN / TN))
@@ -38,7 +42,11 @@ layout(std430, binding = 1) readonly buffer A { f16vec4 a[]; };
 #else
 layout(std430, binding = 1) readonly buffer A { vec4 a[]; };
 #endif
+#ifdef FP16_OUT
+layout(std430, binding = 2) buffer Y { float16_t y[]; };
+#else
 layout(std430, binding = 2) buffer Y { float y[]; };
+#endif
 layout(std430, binding = 3) readonly buffer Rm { int rowmap[]; };
 layout(std430, binding = 4) readonly buffer Tl { ivec4 tiles[]; };
 layout(std430, binding = 5) readonly buffer Rw { float rw[]; };
@@ -50,7 +58,7 @@ layout(push_constant) uniform P {
     uint lda4;     // row pitch of A in vec4
     uint ldk4;     // row pitch of W in vec4
     uint ldy;      // row pitch of Y in floats
-    uint wstride4; // GROUPED: W stride per expert in vec4
+    uint wstride4; // GROUPED: W stride per expert in vec4; PK_F16 (ungrouped): K / 4
     uint up_off4;  // ASWIGLU: offset of the up half in vec4
 } pc;
 
@@ -92,7 +100,11 @@ void main()
             uint m = i / uint(BK / 4);
             uint kq = i % uint(BK / 4);
             f16vec4 v = f16vec4(0.0);
-            if (m < nrows) {
+#ifdef PK_F16
+            if (m < nrows && k4 + kq < pc.wstride4) {
+#else
+            if (m < nrows && k4 + kq < pc.lda4) {
+#endif
                 uint gr = row0 + m;
 #ifdef AGATHER
                 uint ar = uint(rowmap[gr]);
@@ -116,7 +128,11 @@ void main()
             uint n = i / uint(BK / 4);
             uint kq = i % uint(BK / 4);
             f16vec4 v = f16vec4(0.0);
-            if (n0 + n < pc.N) v = f16vec4(w[wbase4 + (n0 + n) * pc.ldk4 + k4 + kq]);
+#ifdef PK_F16
+            if (n0 + n < pc.N && k4 + kq < pc.wstride4) v = f16vec4(w[wbase4 + (n0 + n) * pc.ldk4 + k4 + kq]);
+#else
+            if (n0 + n < pc.N && k4 + kq < pc.ldk4) v = f16vec4(w[wbase4 + (n0 + n) * pc.ldk4 + k4 + kq]);
+#endif
             Bs[kq * 4u + 0u][n >> 2][n & 3u] = v.x;
             Bs[kq * 4u + 1u][n >> 2][n & 3u] = v.y;
             Bs[kq * 4u + 2u][n >> 2][n & 3u] = v.z;
@@ -127,7 +143,7 @@ void main()
             uint m = i / uint(BK / 4);
             uint kq = i % uint(BK / 4);
             vec4 v = vec4(0.0);
-            if (m < nrows) {
+            if (m < nrows && k4 + kq < pc.lda4) {
                 uint gr = row0 + m;
 #ifdef AGATHER
                 uint ar = uint(rowmap[gr]);
@@ -209,7 +225,11 @@ void main()
 #endif
             [[unroll]] for (int j = 0; j < TN; j++) {
                 uint col = n0 + tx * uint(TN) + uint(j);
+#ifdef FP16_OUT
+                if (col < pc.N) y[row * pc.ldy + col] = float16_t(acc[i][0][j] * s);
+#else
                 if (col < pc.N) y[row * pc.ldy + col] = acc[i][0][j] * s;
+#endif
             }
         }
     }

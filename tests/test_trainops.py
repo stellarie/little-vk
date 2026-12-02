@@ -539,21 +539,24 @@ def test_pkf16_gemm_variants_match_fp32(ctx, rng):
 
         cmd = ctx.cmd().begin()
         pc_fwd = push("IIIIIIII", n, m, k // 16, k // 4, k // 4, n, 0, 0)
+        pc_fwd_pk = push("IIIIIIII", n, m, ceil_div(k, 32), k // 4, k // 4, n, k // 4, 0)
         g_fwd = (ceil_div(n, bn), ceil_div(m, bm))
         cmd.dispatch(ctx.pipe(f"gemm_f32_{tname}"), [bw, bx, y32, dummy, dummy, dummy], pc_fwd, g_fwd)
-        cmd.dispatch(ctx.pipe(f"gemm_fp_pkf16_{tname}"), [bw, bx, ypk, dummy, dummy, dummy], pc_fwd, g_fwd)
+        cmd.dispatch(ctx.pipe(f"gemm_fp_pkf16_{tname}"), [bw, bx, ypk, dummy, dummy, dummy], pc_fwd_pk, g_fwd)
 
         pc_dx = push("IIIIIIII", m, k, n, ceil_div(n, 16), n // 4, k // 4, k, 0)
+        pc_dx_pk = push("IIIIIIII", m, k, n, ceil_div(n, 32), n // 4, k // 4, k, 0)
         g_dx = (ceil_div(k, bn), ceil_div(m, bm))
         cmd.dispatch(ctx.pipe(f"gemm_bw_dx_{tname}"), [bdy, bw, dx32], pc_dx, g_dx)
-        cmd.dispatch(ctx.pipe(f"gemm_bw_dx_pkf16_{tname}"), [bdy, bw, dxpk], pc_dx, g_dx)
+        cmd.dispatch(ctx.pipe(f"gemm_bw_dx_pkf16_{tname}"), [bdy, bw, dxpk], pc_dx_pk, g_dx)
 
         pc_dw = push("IIIIIIII", n, k, m, ceil_div(m, 16), n // 4, k // 4, k, 0)
+        pc_dw_pk = push("IIIIIIII", n, k, m, ceil_div(m, 32), n // 4, k // 4, k, 0)
         g_dw = (ceil_div(k, bn), ceil_div(n, bm))
         cmd.dispatch(ctx.pipe(f"gemm_bw_dw_{tname}"), [bdy, bx, dw32], pc_dw, g_dw)
-        cmd.dispatch(ctx.pipe(f"gemm_bw_dw_pkf16_{tname}"), [bdy, bx, dwpk], pc_dw, g_dw)
+        cmd.dispatch(ctx.pipe(f"gemm_bw_dw_pkf16_{tname}"), [bdy, bx, dwpk], pc_dw_pk, g_dw)
         cmd.dispatch(ctx.pipe(f"gemm_bw_dw_accum_{tname}"), [bdy, bx, dwa32], pc_dw, g_dw)
-        cmd.dispatch(ctx.pipe(f"gemm_bw_dw_accum_pkf16_{tname}"), [bdy, bx, dwapk], pc_dw, g_dw)
+        cmd.dispatch(ctx.pipe(f"gemm_bw_dw_accum_pkf16_{tname}"), [bdy, bx, dwapk], pc_dw_pk, g_dw)
         cmd.end().submit()
 
         got_y32 = y32.read(np.float32, m * n).reshape(m, n)
@@ -569,3 +572,114 @@ def test_pkf16_gemm_variants_match_fp32(ctx, rng):
     assert rel_err(got_dxpk, got_dx32) <= 2e-3
     assert rel_err(got_dwpk, got_dw32) <= 2e-3
     assert rel_err(got_dwapk, got_dwa32) <= 2e-3
+
+
+def test_softmax_ce_f16_masked_valid_v_and_padding(ctx, rng):
+    """softmax_ce_f16 handles tgt == -1, valid_v > 0, ldl > V, and scale = 1.0."""
+    assert ctx.info["has_fp16"]
+    m, v, valid_v, pad = 9, 40, 28, 4
+    ldl = v + pad
+    logits_f32 = f32(2.0 * rng.standard_normal((m, v)))
+    logits_f16 = logits_f32.astype(np.float16)
+    tgt = rng.integers(0, valid_v, m).astype(np.int32)
+    tgt[0] = -1
+    tgt[4] = -1
+
+    # Reference in fp64 on the fp16-rounded logits, masked to valid_v and tgt >= 0.
+    want_loss = np.zeros(m, dtype=np.float64)
+    want_dlogits = np.zeros((m, v), dtype=np.float64)
+    for i in range(m):
+        if tgt[i] < 0:
+            continue
+        row = logits_f16[i, :valid_v].astype(np.float64)
+        row_m = row - row.max()
+        p = np.exp(row_m)
+        p /= p.sum()
+        want_loss[i] = -np.log(p[tgt[i]])
+        p[tgt[i]] -= 1.0
+        want_dlogits[i, :valid_v] = p
+
+    sent16 = np.float16(-7.5)
+    buf_logits = np.full((m + 2, ldl), sent16, dtype=np.float16)
+    buf_logits[:m, :v] = logits_f16
+    buf_loss = np.full(m + 3, np.float32(-9.0), dtype=np.float32)
+
+    with ctx.scope():
+        bl = ctx.upload(buf_logits)
+        bt = ctx.upload(tgt)
+        bo = ctx.upload(buf_loss)
+        cmd = ctx.cmd().begin()
+        trainops.record(cmd, "softmax_ce_f16", [bl, bt, bo],
+                        {"M": m, "V": v, "ldl": ldl, "valid_v": valid_v, "scale": 1.0})
+        cmd.end().submit()
+        got_dlogits = bl.read(np.float16, buf_logits.size).reshape(buf_logits.shape)
+        got_loss = bo.read(np.float32, buf_loss.size)
+
+    assert rel_err(got_loss[:m], want_loss) <= 2e-3
+    assert got_loss[0] == 0.0 and got_loss[4] == 0.0
+    assert rel_err(got_dlogits[:m, :v].astype(np.float64), want_dlogits) <= 5e-3
+    np.testing.assert_array_equal(got_dlogits[0, :v], np.zeros(v, dtype=np.float16))
+    np.testing.assert_array_equal(got_dlogits[4, :v], np.zeros(v, dtype=np.float16))
+    np.testing.assert_array_equal(got_dlogits[:m, valid_v:v], np.zeros((m, v - valid_v), dtype=np.float16))
+    np.testing.assert_array_equal(got_dlogits[:m, v:], buf_logits[:m, v:])
+    np.testing.assert_array_equal(got_dlogits[m:, :], buf_logits[m:, :])
+    np.testing.assert_array_equal(got_loss[m:], buf_loss[m:])
+
+
+def test_pkf16_f16out_and_f16dy_scaled(ctx, rng):
+    """Direct tests for gemm_fp_pkf16_f16out (with non-32-multiple K and dirty stride padding) and
+    gemm_bw_{dx,dw}_pkf16_f16dy with non-unit pc.scale."""
+    from little_vk.host import push
+    from little_vk.kernels import ceil_div, tile_name
+
+    assert ctx.info["has_fp16"]
+    m, n, k = 37, 80, 48
+    ldx, ldw = 64, 80  # > k, with dirty padding past k to verify wstride4 bounds check
+    scale = 1.0 / m
+    tile = (64, 64, 8)
+    bm, bn, _ = tile
+    tname = tile_name(tile)
+
+    x_pad = f32(np.full((m, ldx), np.nan))
+    x = f32(rng.standard_normal((m, k)))
+    x_pad[:, :k] = x
+    w_pad = f32(np.full((n, ldw), np.nan))
+    w = f32(rng.standard_normal((n, k)))
+    w_pad[:, :k] = w
+    dy = f32(rng.standard_normal((m, n)))
+    dy16 = dy.astype(np.float16)
+
+    with ctx.scope():
+        bx_pad, bw_pad = ctx.upload(x_pad), ctx.upload(w_pad)
+        bx, bw, bdy16 = ctx.upload(x), ctx.upload(w), ctx.upload(dy16)
+        dummy = ctx.buffer(256)
+        y16 = ctx.buffer(2 * m * n)
+        dx_out = ctx.buffer(4 * m * k)
+        dw_out = ctx.buffer(4 * n * k)
+
+        cmd = ctx.cmd().begin()
+        pc_fwd = push("IIIIIIII", n, m, ceil_div(k, 32), ldx // 4, ldw // 4, n, k // 4, 0)
+        cmd.dispatch(ctx.pipe(f"gemm_fp_pkf16_f16out_{tname}"), [bw_pad, bx_pad, y16, dummy, dummy, dummy],
+                     pc_fwd, (ceil_div(n, bn), ceil_div(m, bm)))
+
+        pc_dx = push("IIIIIIIf", m, k, n, ceil_div(n, 32), n // 4, k // 4, k, scale)
+        cmd.dispatch(ctx.pipe(f"gemm_bw_dx_pkf16_f16dy_{tname}"), [bdy16, bw, dx_out],
+                     pc_dx, (ceil_div(k, bn), ceil_div(m, bm)))
+
+        pc_dw = push("IIIIIIIf", n, k, m, ceil_div(m, 32), n // 4, k // 4, k, scale)
+        cmd.dispatch(ctx.pipe(f"gemm_bw_dw_pkf16_f16dy_{tname}"), [bdy16, bx, dw_out],
+                     pc_dw, (ceil_div(k, bn), ceil_div(n, bm)))
+        cmd.end().submit()
+
+        got_y16 = y16.read(np.float16, m * n).reshape(m, n).astype(np.float64)
+        got_dx = dx_out.read(np.float32, m * k).reshape(m, k).astype(np.float64)
+        got_dw = dw_out.read(np.float32, n * k).reshape(n, k).astype(np.float64)
+
+    want_y = x.astype(np.float64) @ w.astype(np.float64).T
+    want_dx = (dy16.astype(np.float64) * scale) @ w.astype(np.float64)
+    want_dw = (dy16.astype(np.float64) * scale).T @ x.astype(np.float64)
+
+    assert np.all(np.isfinite(got_y16))
+    assert rel_err(got_y16, want_y) <= 5e-3
+    assert rel_err(got_dx, want_dx) <= 2e-3
+    assert rel_err(got_dw, want_dw) <= 2e-3

@@ -359,3 +359,69 @@ def test_loop_norm_single_loop_zero_grad(ctx, rng):
         ln_grad = step.grads["loop_norm.weight"].read(np.float32, d.hidden)
         assert np.all(ln_grad == 0.0)
 
+
+def test_fp16_non_32_multiple_k_matches_fp32(ctx, rng):
+    """TrainStep(..., fp16=True) with non-multiple-of-32 K (hidden=48, n_heads=3, ffn=80) matches fp32."""
+    assert ctx.info["has_fp16"]
+    d32 = replace(SMALL, hidden=48, n_heads=3, ffn=80, fp16=False)
+    d16 = replace(d32, fp16=True)
+    params = make_params(rng, param_shapes(d32))
+    tokens = make_tokens(rng, d32, 2, 8)
+    with ctx.scope():
+        s32 = TrainStep(ctx, d32, 2, 8)
+        s16 = TrainStep(ctx, d16, 2, 8)
+        s32.set_params(params)
+        s16.set_params(params)
+        l32 = s32.loss(tokens)
+        l16 = s16.loss(tokens)
+        assert abs(l16 - l32) / abs(l32) <= 1e-2
+        for name, shape in s32.shapes.items():
+            g32 = s32.grads[name].read(np.float32, int(np.prod(shape)))
+            g16 = s16.grads[name].read(np.float32, int(np.prod(shape)))
+            assert np.all(np.isfinite(g16)), f"{name} has non-finite grad"
+            err = np.linalg.norm(g16 - g32) / max(np.linalg.norm(g32), 1e-8)
+            assert err <= 5e-2, f"{name}: rel err {err:.2e}"
+
+
+def test_fp16_dirty_qkv_pad_and_masked_sft_targets(ctx, rng):
+    """TrainStep(..., fp16=True) on SMALL ignores dirty QKV_PAD tail and masked SFT targets (-1)."""
+    assert ctx.info["has_fp16"]
+    d32 = replace(SMALL, fp16=False)
+    d16 = replace(SMALL, fp16=True)
+    params = make_params(rng, param_shapes(d32))
+    b, t = 2, 8
+    inp = rng.integers(0, d32.vocab_size, (b, t), dtype=np.int32)
+    tgt = rng.integers(0, d32.vocab_size, (b, t), dtype=np.int32)
+    tgt[:, :3] = -1
+
+    with ctx.scope():
+        s32 = TrainStep(ctx, d32, b, t, attn="gemm")
+        s16 = TrainStep(ctx, d16, b, t, attn="gemm")
+        # Poison the QKV_PAD tail with NaNs so any out-of-bounds K read in PK_F16 attention surfaces immediately.
+        hd = d16.hidden // d16.n_heads
+        qkv_active = b * t * (d16.hidden + 2 * hd)
+        for saved in s16.saved:
+            dirty = np.full(qkv_active + 128, np.nan, dtype=np.float32)
+            saved.qkv.write(dirty)
+        s32.set_params(params)
+        s16.set_params(params)
+        l32 = s32.loss(inp, tgt)
+        l16 = s16.loss(inp, tgt)
+        assert np.isfinite(l16)
+        assert abs(l16 - l32) / abs(l32) <= 1e-2
+        for name, shape in s32.shapes.items():
+            g32 = s32.grads[name].read(np.float32, int(np.prod(shape)))
+            g16 = s16.grads[name].read(np.float32, int(np.prod(shape)))
+            assert np.all(np.isfinite(g16)), f"{name} has non-finite grad"
+            err = np.linalg.norm(g16 - g32) / max(np.linalg.norm(g32), 1e-8)
+            assert err <= 5e-2, f"{name}: rel err {err:.2e}"
+
+
+def test_dw_rejects_accum_with_f16dy(ctx):
+    """_dw guards against the unsupported accum=True + f16dy=True combination."""
+    with ctx.scope():
+        step = TrainStep(ctx, SMALL, 1, 4)
+        with pytest.raises(ValueError, match="accum=True.*f16dy=True"):
+            step._dw(None, None, None, None, 16, 16, accum=True, f16dy=True)
+
+

@@ -23,7 +23,7 @@ from .kernels import ceil_div, tile_name
 from .trainops import record
 
 TILE = (64, 64, 8)
-# gemm_fp.comp reads K in steps of 16 without a bounds check, and the vec4 loads need 4.
+# gemm_f32 reads K in steps of 16 without a bounds check (PK_F16 bounds-checks K4), and vec4 loads need 4.
 ALIGN = 16
 MAX_HEAD_DIM = 128
 # The positive normal float32 range. A push constant outside it overflows struct.pack or flushes to 0.
@@ -311,7 +311,7 @@ class TrainStep:
         else:
             self.saved = [make_saved() for _ in range(eff)]
         self.hf = self._floats(m, d.hidden)
-        self.logits = self._floats(m, d.vocab_size)
+        self.logits = self.ctx.buffer(2 * m * d.vocab_size) if self.fp16 else self._floats(m, d.vocab_size)
         # Gradient scratch, shared by every block. `dh` holds one gradient at a time: barriers order its uses.
         self.dres, self.dmid, self.dh = (self._floats(m, d.hidden) for _ in range(3))
         self.dact, self.dgu = self._floats(m, d.ffn), self._floats(m, 2 * d.ffn)
@@ -342,59 +342,85 @@ class TrainStep:
         if barrier:
             cmd.barrier()
 
-    def _fwd(self, cmd, w: Buf, x: Buf, y: Buf, n: int, k: int, barrier: bool = True) -> None:
+    def _fwd(self, cmd, w: Buf, x: Buf, y: Buf, n: int, k: int, barrier: bool = True, f16out: bool = False) -> None:
         """y[m, n] = x[m, k] @ w[n, k].T"""
         bm, bn, _ = TILE
-        pipe = self.ctx.pipe(f"gemm_fp_pkf16_{tile_name(TILE)}" if self.fp16 else f"gemm_f32_{tile_name(TILE)}")
+        bk = 32 if self.fp16 else 16
+        if self.fp16:
+            pipe_name = f"gemm_fp_pkf16_f16out_{tile_name(TILE)}" if f16out else f"gemm_fp_pkf16_{tile_name(TILE)}"
+        else:
+            pipe_name = f"gemm_f32_{tile_name(TILE)}"
+        pipe = self.ctx.pipe(pipe_name)
         cmd.dispatch(pipe, [w, x, y, *[self.dummy] * 3],
-                     push("IIIIIIII", n, self.m, k // 16, k // 4, k // 4, n, 0, 0),
+                     push("IIIIIIII", n, self.m, ceil_div(k, bk), k // 4, k // 4, n, k // 4 if self.fp16 else 0, 0),
                      (ceil_div(n, bn), ceil_div(self.m, bm)))
         if barrier:
             cmd.barrier()
 
-    def _dx(self, cmd, dy: Buf, w: Buf, dx: Buf, n: int, k: int, barrier: bool = True) -> None:
+    def _dx(self, cmd, dy: Buf, w: Buf, dx: Buf, n: int, k: int, barrier: bool = True,
+            f16dy: bool = False, scale: float = 1.0) -> None:
         """dx[m, k] = dy[m, n] @ w[n, k]"""
         bm, bn, _ = TILE
-        pipe = self.ctx.pipe(f"gemm_bw_dx_pkf16_{tile_name(TILE)}" if self.fp16 else f"gemm_bw_dx_{tile_name(TILE)}")
-        cmd.dispatch(pipe, [dy, w, dx],
-                     push("IIIIIIII", self.m, k, n, ceil_div(n, 16), n // 4, k // 4, k, 0),
-                     (ceil_div(k, bn), ceil_div(self.m, bm)))
+        bk = 32 if self.fp16 else 16
+        if f16dy:
+            pipe = self.ctx.pipe(f"gemm_bw_dx_pkf16_f16dy_{tile_name(TILE)}")
+            pc = push("IIIIIIIf", self.m, k, n, ceil_div(n, bk), n // 4, k // 4, k, scale)
+        else:
+            pipe = self.ctx.pipe(f"gemm_bw_dx_pkf16_{tile_name(TILE)}" if self.fp16 else f"gemm_bw_dx_{tile_name(TILE)}")
+            pc = push("IIIIIIII", self.m, k, n, ceil_div(n, bk), n // 4, k // 4, k, 0)
+        cmd.dispatch(pipe, [dy, w, dx], pc, (ceil_div(k, bn), ceil_div(self.m, bm)))
         if barrier:
             cmd.barrier()
 
-    def _dw(self, cmd, dy: Buf, x: Buf, dw: Buf, n: int, k: int, barrier: bool = True, accum: bool = False) -> None:
+    def _dw(self, cmd, dy: Buf, x: Buf, dw: Buf, n: int, k: int, barrier: bool = True, accum: bool = False,
+            f16dy: bool = False, scale: float = 1.0) -> None:
         """dw[n, k] = dy[m, n].T @ x[m, k] (or += when accum=True)."""
+        if accum and f16dy:
+            raise ValueError("accum=True is not supported with f16dy=True")
         bm, bn, _ = TILE
+        bk = 32 if self.fp16 else 16
         suffix = "_accum" if accum else ""
-        fmt = "_pkf16" if self.fp16 else ""
-        pipe = self.ctx.pipe(f"gemm_bw_dw{suffix}{fmt}_{tile_name(TILE)}")
-        cmd.dispatch(pipe, [dy, x, dw],
-                     push("IIIIIIII", n, k, self.m, ceil_div(self.m, 16), n // 4, k // 4, k, 0),
-                     (ceil_div(k, bn), ceil_div(n, bm)))
+        if f16dy:
+            pipe = self.ctx.pipe(f"gemm_bw_dw{suffix}_pkf16_f16dy_{tile_name(TILE)}")
+            pc = push("IIIIIIIf", n, k, self.m, ceil_div(self.m, bk), n // 4, k // 4, k, scale)
+        else:
+            fmt = "_pkf16" if self.fp16 else ""
+            pipe = self.ctx.pipe(f"gemm_bw_dw{suffix}{fmt}_{tile_name(TILE)}")
+            pc = push("IIIIIIII", n, k, self.m, ceil_div(self.m, bk), n // 4, k // 4, k, 0)
+        cmd.dispatch(pipe, [dy, x, dw], pc, (ceil_div(k, bn), ceil_div(n, bm)))
         if barrier:
             cmd.barrier()
 
     def _nt(self, cmd, w: Buf, x: Buf, y: Buf, offs, rows: int, n: int, k: int, ldx: int, ldw: int, ldy: int) -> None:
         """y[rows, n] = x[rows, k] @ w[n, k].T on views that start `offs` floats into (w, x, y). No barrier."""
         bm, bn, _ = ATTN_TILES["nt"]
-        cmd.dispatch(self.ctx.pipe(f"gemm_f32_{tile_name(ATTN_TILES['nt'])}"), [w, x, y, *[self.dummy] * 3],
-                     push("IIIIIIII", n, rows, k // 16, ldx // 4, ldw // 4, ldy, 0, 0),
+        bk = 32 if self.fp16 else 16
+        pipe = self.ctx.pipe(f"gemm_fp_pkf16_{tile_name(ATTN_TILES['nt'])}" if self.fp16
+                             else f"gemm_f32_{tile_name(ATTN_TILES['nt'])}")
+        cmd.dispatch(pipe, [w, x, y, *[self.dummy] * 3],
+                     push("IIIIIIII", n, rows, ceil_div(k, bk), ldx // 4, ldw // 4, ldy, k // 4 if self.fp16 else 0, 0),
                      (ceil_div(n, bn), ceil_div(rows, bm)), offsets=[4 * o for o in (*offs, 0, 0, 0)])
 
     def _nx(self, cmd, dy: Buf, w: Buf, dx: Buf, offs, rows: int, cols: int, red: int, lddy: int, ldw: int,
             ldx: int) -> None:
         """dx[rows, cols] = dy[rows, red] @ w[red, cols] on views that start `offs` floats into (dy, w, dx)."""
         bm, bn, _ = ATTN_TILES["dx"]
-        cmd.dispatch(self.ctx.pipe(f"gemm_bw_dx_{tile_name(ATTN_TILES['dx'])}"), [dy, w, dx],
-                     push("IIIIIIII", rows, cols, red, ceil_div(red, 16), lddy // 4, ldw // 4, ldx, 0),
+        bk = 32 if self.fp16 else 16
+        pipe = self.ctx.pipe(f"gemm_bw_dx_pkf16_{tile_name(ATTN_TILES['dx'])}" if self.fp16
+                             else f"gemm_bw_dx_{tile_name(ATTN_TILES['dx'])}")
+        cmd.dispatch(pipe, [dy, w, dx],
+                     push("IIIIIIII", rows, cols, red, ceil_div(red, bk), lddy // 4, ldw // 4, ldx, 0),
                      (ceil_div(cols, bn), ceil_div(rows, bm)), offsets=[4 * o for o in offs])
 
     def _nw(self, cmd, dy: Buf, x: Buf, dw: Buf, offs, rows: int, cols: int, red: int, lddy: int, ldx: int,
             ldw: int) -> None:
         """dw[rows, cols] = dy[red, rows].T @ x[red, cols] on views that start `offs` floats into (dy, x, dw)."""
         bm, bn, _ = ATTN_TILES["dw"]
-        cmd.dispatch(self.ctx.pipe(f"gemm_bw_dw_{tile_name(ATTN_TILES['dw'])}"), [dy, x, dw],
-                     push("IIIIIIII", rows, cols, red, ceil_div(red, 16), lddy // 4, ldx // 4, ldw, 0),
+        bk = 32 if self.fp16 else 16
+        pipe = self.ctx.pipe(f"gemm_bw_dw_pkf16_{tile_name(ATTN_TILES['dw'])}" if self.fp16
+                             else f"gemm_bw_dw_{tile_name(ATTN_TILES['dw'])}")
+        cmd.dispatch(pipe, [dy, x, dw],
+                     push("IIIIIIII", rows, cols, red, ceil_div(red, bk), lddy // 4, ldx // 4, ldw, 0),
                      (ceil_div(cols, bn), ceil_div(rows, bm)), offsets=[4 * o for o in offs])
 
     def _attn_blocks(self):
@@ -497,8 +523,9 @@ class TrainStep:
             self._fwd(cmd, self._w(n + "mlp.down.weight"), a.act, xs[step_idx + 1], h, f)
             pending_res = a.mid
         self._op(cmd, "rmsnorm_res", [pending_res, xs[-1], p["norm.weight"], self.hf], **norm_dims)
-        self._fwd(cmd, self._w("embed.weight"), self.hf, self.logits, v, h)
-        self._op(cmd, "softmax_ce", [self.logits, self.tgt, self.row_loss], M=m, V=v, ldl=v, valid_v=d.valid_vocab)
+        self._fwd(cmd, self._w("embed.weight"), self.hf, self.logits, v, h, f16out=self.fp16)
+        self._op(cmd, "softmax_ce_f16" if self.fp16 else "softmax_ce", [self.logits, self.tgt, self.row_loss],
+                 M=m, V=v, ldl=v, valid_v=d.valid_vocab, scale=1.0 if self.fp16 else 1.0 / m)
 
     def _record_eval(self):
         cmd = self.ctx.cmd().begin()
@@ -521,8 +548,8 @@ class TrainStep:
         self._record_forward(cmd)
 
         # The logits now hold dlogits. The head's dW starts the embedding gradient.
-        self._dw(cmd, self.logits, self.hf, g["embed.weight"], v, h, barrier=False)
-        self._dx(cmd, self.logits, self._w("embed.weight"), self.dh, v, h)
+        self._dw(cmd, self.logits, self.hf, g["embed.weight"], v, h, barrier=False, f16dy=self.fp16, scale=1.0 / m)
+        self._dx(cmd, self.logits, self._w("embed.weight"), self.dh, v, h, f16dy=self.fp16, scale=1.0 / m)
         self._op(cmd, "rmsnorm_bw_dx", [xs[-1], p["norm.weight"], self.dh, self.dres, self.rinv], **norm_dims)
         self._op(cmd, "rmsnorm_bw_dg", [xs[-1], self.dh, self.rinv, g["norm.weight"]], M=m, K=h)
         p_end, core_end = d.n_prelude, d.n_layers - d.n_coda

@@ -18,7 +18,11 @@
 #define TM 4
 #endif
 #ifndef BK
+#ifdef PK_F16
+#define BK 32
+#else
 #define BK 16
+#endif
 #endif
 #define TN 4
 #define NT ((BM / TM) * (BN / TN))
@@ -26,7 +30,11 @@
 
 layout(local_size_x = NT) in;
 
-#ifdef FP16_IN
+#ifdef FP16_DY
+layout(std430, binding = 0) readonly buffer DY { f16vec4 dy[]; };
+// BW_DX: W[N,K]. BW_DW: X[M,K].
+layout(std430, binding = 1) readonly buffer B { vec4 b[]; };
+#elif defined(FP16_IN)
 layout(std430, binding = 0) readonly buffer DY { f16vec4 dy[]; };
 // BW_DX: W[N,K]. BW_DW: X[M,K].
 layout(std430, binding = 1) readonly buffer B { f16vec4 b[]; };
@@ -45,7 +53,11 @@ layout(push_constant) uniform P {
     uint lda4;  // row pitch of dY in vec4
     uint ldb4;  // row pitch of B in vec4
     uint ldo;   // row pitch of the output in floats
+#ifdef FP16_DY
+    float scale;
+#else
     uint pad;
+#endif
 } pc;
 
 #if defined(FP16_IN) || defined(PK_F16)
@@ -158,10 +170,15 @@ void main()
             [[unroll]] for (int j = 0; j < TN; j++) {
                 uint col = c0 + tx * uint(TN) + uint(j);
                 if (col < pc.C) {
-#ifdef ACCUM
-                    o[row * pc.ldo + col] += acc[i][0][j];
+#ifdef FP16_DY
+                    float val = acc[i][0][j] * pc.scale;
 #else
-                    o[row * pc.ldo + col] = acc[i][0][j];
+                    float val = acc[i][0][j];
+#endif
+#ifdef ACCUM
+                    o[row * pc.ldo + col] += val;
+#else
+                    o[row * pc.ldo + col] = val;
 #endif
                 }
             }

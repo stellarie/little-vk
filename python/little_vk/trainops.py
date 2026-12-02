@@ -209,6 +209,7 @@ OPS = {
     "copy_cols": Op("copy_cols", 2, _copy_cols),
     "swiglu": Op("act_swiglu", 2, _swiglu),
     "softmax_ce": Op("softmax_ce", 3, _softmax_ce),
+    "softmax_ce_f16": Op("softmax_ce_f16", 3, _softmax_ce),
     "embed_scatter": Op("embed_scatter", 4, _embed_scatter),
     "rmsnorm_bw_dx": Op("rmsnorm_bw_dx", 5, _rmsnorm_bw_dx),
     "rmsnorm_bw_dg": Op("rmsnorm_bw_dg", 4, _rmsnorm_bw_dg),
