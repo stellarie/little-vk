@@ -683,3 +683,92 @@ def test_pkf16_f16out_and_f16dy_scaled(ctx, rng):
     assert rel_err(got_y16, want_y) <= 5e-3
     assert rel_err(got_dx, want_dx) <= 2e-3
     assert rel_err(got_dw, want_dw) <= 2e-3
+
+
+def test_fp16_mlp_ops_match_reference(ctx, rng):
+    """Direct tests for swiglu_f16, swiglu_bw_f16, gemm_fp_pkf16_f16a, gemm_bw_dx_pkf16_f16out,
+    gemm_bw_dw[_accum]_pkf16_f16b, and gemm_bw_dw_accum_pkf16_f16dy."""
+    from little_vk.host import push
+    from little_vk.kernels import ceil_div, tile_name
+
+    assert ctx.info["has_fp16"]
+    m, f, h = 37, 48, 64
+    scale_up = float(m)
+    scale_dn = 1.0 / m
+    tile = (64, 64, 8)
+    bm, bn, _ = tile
+    tname = tile_name(tile)
+
+    gu = f32(rng.standard_normal((m, 2 * f)))
+    gu16 = gu.astype(np.float16)
+    dout = f32(rng.standard_normal((m, f)))
+    dout16 = dout.astype(np.float16)
+    w_down = f32(rng.standard_normal((h, f)))
+    dres = f32(rng.standard_normal((m, h)))
+    h2 = f32(rng.standard_normal((m, h)))
+    dw_init_b = f32(rng.standard_normal((h, f)))
+    dw_init_dy = f32(rng.standard_normal((2 * f, h)))
+
+    with ctx.scope():
+        b_gu16 = ctx.upload(gu16)
+        b_act16 = ctx.buffer(2 * m * f)
+        b_dout16 = ctx.upload(dout16)
+        b_dgu16 = ctx.buffer(2 * m * 2 * f)
+        b_wdown = ctx.upload(w_down)
+        b_y = ctx.buffer(4 * m * h)
+        b_dres = ctx.upload(dres)
+        b_dact16 = ctx.buffer(2 * m * f)
+        b_dw_b = ctx.buffer(4 * h * f)
+        b_dw_b_acc = ctx.upload(dw_init_b)
+        b_h2 = ctx.upload(h2)
+        b_dw_dy_acc = ctx.upload(dw_init_dy)
+        dummy = ctx.buffer(256)
+
+        cmd = ctx.cmd().begin()
+        trainops.record(cmd, "swiglu_f16", [b_gu16, b_act16], {"M": m, "F": f, "lda": 2 * f, "ldo": f})
+        cmd.barrier()
+        trainops.record(cmd, "swiglu_bw_f16", [b_gu16, b_dout16, b_dgu16], {"M": m, "F": f, "lda": 2 * f, "ldo": f})
+        cmd.barrier()
+
+        pc_f16a = push("IIIIIIII", h, m, ceil_div(f, 32), f // 4, f // 4, h, f // 4, 0)
+        cmd.dispatch(ctx.pipe(f"gemm_fp_pkf16_f16a_{tname}"), [b_wdown, b_act16, b_y, dummy, dummy, dummy],
+                     pc_f16a, (ceil_div(h, bn), ceil_div(m, bm)))
+
+        pc_f16out = push("IIIIIIIf", m, f, h, ceil_div(h, 32), h // 4, f // 4, f, scale_up)
+        cmd.dispatch(ctx.pipe(f"gemm_bw_dx_pkf16_f16out_{tname}"), [b_dres, b_wdown, b_dact16],
+                     pc_f16out, (ceil_div(f, bn), ceil_div(m, bm)))
+
+        pc_f16b = push("IIIIIIII", h, f, m, ceil_div(m, 32), h // 4, f // 4, f, 0)
+        cmd.dispatch(ctx.pipe(f"gemm_bw_dw_pkf16_f16b_{tname}"), [b_dres, b_act16, b_dw_b],
+                     pc_f16b, (ceil_div(f, bn), ceil_div(h, bm)))
+        cmd.dispatch(ctx.pipe(f"gemm_bw_dw_accum_pkf16_f16b_{tname}"), [b_dres, b_act16, b_dw_b_acc],
+                     pc_f16b, (ceil_div(f, bn), ceil_div(h, bm)))
+
+        pc_f16dy_acc = push("IIIIIIIf", 2 * f, h, m, ceil_div(m, 32), (2 * f) // 4, h // 4, h, scale_dn)
+        cmd.dispatch(ctx.pipe(f"gemm_bw_dw_accum_pkf16_f16dy_{tname}"), [b_dgu16, b_h2, b_dw_dy_acc],
+                     pc_f16dy_acc, (ceil_div(h, bn), ceil_div(2 * f, bm)))
+        cmd.end().submit()
+
+        got_act16 = b_act16.read(np.float16, m * f).reshape(m, f).astype(np.float64)
+        got_dgu16 = b_dgu16.read(np.float16, m * 2 * f).reshape(m, 2 * f).astype(np.float64)
+        got_y = b_y.read(np.float32, m * h).reshape(m, h).astype(np.float64)
+        got_dact16 = b_dact16.read(np.float16, m * f).reshape(m, f).astype(np.float64)
+        got_dw_b = b_dw_b.read(np.float32, h * f).reshape(h, f).astype(np.float64)
+        got_dw_b_acc = b_dw_b_acc.read(np.float32, h * f).reshape(h, f).astype(np.float64)
+        got_dw_dy_acc = b_dw_dy_acc.read(np.float32, 2 * f * h).reshape(2 * f, h).astype(np.float64)
+
+    want_act = ref.swiglu(gu16.astype(np.float64), f)
+    want_dgu = ref.swiglu_bw(gu16.astype(np.float64), dout16.astype(np.float64), f)
+    want_y = got_act16 @ w_down.astype(np.float64).T
+    want_dact = (dres.astype(np.float64) @ w_down.astype(np.float64)) * scale_up
+    want_dw_b = dres.astype(np.float64).T @ got_act16
+    want_dw_b_acc = dw_init_b.astype(np.float64) + want_dw_b
+    want_dw_dy_acc = dw_init_dy.astype(np.float64) + (got_dgu16 * scale_dn).T @ h2.astype(np.float64)
+
+    assert rel_err(got_act16, want_act) <= 2e-3
+    assert rel_err(got_dgu16, want_dgu) <= 2e-3
+    assert rel_err(got_y, want_y) <= 2e-3
+    assert rel_err(got_dact16, want_dact) <= 5e-3
+    assert rel_err(got_dw_b, want_dw_b) <= 2e-3
+    assert rel_err(got_dw_b_acc, want_dw_b_acc) <= 2e-3
+    assert rel_err(got_dw_dy_acc, want_dw_dy_acc) <= 2e-3

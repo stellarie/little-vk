@@ -2,20 +2,33 @@
 // Backward of out = silu(gate) * up, with gu[m] = [gate | up] as in act_swiglu.comp:
 // dgate = dout * up * silu'(gate), dup = dout * silu(gate), both into dgu[m] with gu's pitch.
 // Buffers: gu, dout, dgu.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
 layout(local_size_x = 64) in;
+#ifdef FP16_IO
+layout(std430, binding = 0) readonly buffer Gu { float16_t gu[]; };
+layout(std430, binding = 1) readonly buffer Dout { float16_t dout[]; };
+layout(std430, binding = 2) buffer Dgu { float16_t dgu[]; };
+#else
 layout(std430, binding = 0) readonly buffer Gu { float gu[]; };
 layout(std430, binding = 1) readonly buffer Dout { float dout[]; };
 layout(std430, binding = 2) buffer Dgu { float dgu[]; };
+#endif
 layout(push_constant) uniform P { uint F; uint lda; uint ldo; } pc;
 void main()
 {
     uint i = gl_GlobalInvocationID.x;
     uint m = gl_WorkGroupID.y;
     if (i >= pc.F) return;
-    float g = gu[m * pc.lda + i];
-    float u = gu[m * pc.lda + pc.F + i];
-    float d = dout[m * pc.ldo + i];
+    float g = float(gu[m * pc.lda + i]);
+    float u = float(gu[m * pc.lda + pc.F + i]);
+    float d = float(dout[m * pc.ldo + i]);
     float s = 1.0 / (1.0 + exp(-g));
+#ifdef FP16_IO
+    dgu[m * pc.lda + i] = float16_t(d * u * s * (1.0 + g * (1.0 - s)));
+    dgu[m * pc.lda + pc.F + i] = float16_t(d * g * s);
+#else
     dgu[m * pc.lda + i] = d * u * s * (1.0 + g * (1.0 - s));
     dgu[m * pc.lda + pc.F + i] = d * g * s;
+#endif
 }

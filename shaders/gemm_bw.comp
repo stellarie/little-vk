@@ -34,6 +34,10 @@ layout(local_size_x = NT) in;
 layout(std430, binding = 0) readonly buffer DY { f16vec4 dy[]; };
 // BW_DX: W[N,K]. BW_DW: X[M,K].
 layout(std430, binding = 1) readonly buffer B { vec4 b[]; };
+#elif defined(FP16_B)
+layout(std430, binding = 0) readonly buffer DY { vec4 dy[]; };
+// BW_DX: W[N,K]. BW_DW: X[M,K].
+layout(std430, binding = 1) readonly buffer B { f16vec4 b[]; };
 #elif defined(FP16_IN)
 layout(std430, binding = 0) readonly buffer DY { f16vec4 dy[]; };
 // BW_DX: W[N,K]. BW_DW: X[M,K].
@@ -43,7 +47,11 @@ layout(std430, binding = 0) readonly buffer DY { vec4 dy[]; };
 // BW_DX: W[N,K]. BW_DW: X[M,K].
 layout(std430, binding = 1) readonly buffer B { vec4 b[]; };
 #endif
+#ifdef FP16_OUT
+layout(std430, binding = 2) buffer O { float16_t o[]; };
+#else
 layout(std430, binding = 2) buffer O { float o[]; };
+#endif
 
 layout(push_constant) uniform P {
     uint R;     // output rows
@@ -53,7 +61,7 @@ layout(push_constant) uniform P {
     uint lda4;  // row pitch of dY in vec4
     uint ldb4;  // row pitch of B in vec4
     uint ldo;   // row pitch of the output in floats
-#ifdef FP16_DY
+#if defined(FP16_DY) || defined(FP16_OUT)
     float scale;
 #else
     uint pad;
@@ -170,15 +178,23 @@ void main()
             [[unroll]] for (int j = 0; j < TN; j++) {
                 uint col = c0 + tx * uint(TN) + uint(j);
                 if (col < pc.C) {
-#ifdef FP16_DY
+#if defined(FP16_DY) || defined(FP16_OUT)
                     float val = acc[i][0][j] * pc.scale;
 #else
                     float val = acc[i][0][j];
 #endif
+#ifdef FP16_OUT
+#ifdef ACCUM
+                    o[row * pc.ldo + col] = float16_t(float(o[row * pc.ldo + col]) + val);
+#else
+                    o[row * pc.ldo + col] = float16_t(val);
+#endif
+#else
 #ifdef ACCUM
                     o[row * pc.ldo + col] += val;
 #else
                     o[row * pc.ldo + col] = val;
+#endif
 #endif
                 }
             }

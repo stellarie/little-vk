@@ -106,14 +106,14 @@ def test_c2_1_gemm_attention_in_small_blocks_matches_reference(ctx, monkeypatch,
     check_parity(ctx, SMALL, 2, 24, "gemm")
 
 
-def test_attn_auto_picks_gemm_inside_the_budget_and_fused_outside(ctx, monkeypatch):
+def test_attn_auto_picks_fused_and_gemm_is_explicit(ctx):
     with ctx.scope():
         step = TrainStep(ctx, SMALL, 2, 8)
-        assert step.attn == "gemm"
-        assert 0 < step.attn_bytes <= trainstep.ATTN_BUDGET_BYTES
-        monkeypatch.setattr(trainstep, "ATTN_BUDGET_BYTES", step.attn_bytes - 1)
-        assert TrainStep(ctx, SMALL, 2, 8).attn == "fused"
-        assert TrainStep(ctx, SMALL, 2, 8, attn="gemm").attn == "gemm"
+        assert step.attn == "fused"
+        assert step.attn_bytes > 0
+        gemm_step = TrainStep(ctx, SMALL, 2, 8, attn="gemm")
+        assert gemm_step.attn == "gemm"
+        assert gemm_step.attn_bytes > step.attn_bytes
 
 
 def test_attn_auto_falls_back_when_the_head_is_not_a_multiple_of_16(ctx):
@@ -417,11 +417,41 @@ def test_fp16_dirty_qkv_pad_and_masked_sft_targets(ctx, rng):
             assert err <= 5e-2, f"{name}: rel err {err:.2e}"
 
 
-def test_dw_rejects_accum_with_f16dy(ctx):
-    """_dw guards against the unsupported accum=True + f16dy=True combination."""
+def test_dw_rejects_f16dy_with_f16b(ctx):
+    """_dw guards against the unsupported f16dy=True + f16b=True combination."""
     with ctx.scope():
         step = TrainStep(ctx, SMALL, 1, 4)
-        with pytest.raises(ValueError, match="accum=True.*f16dy=True"):
-            step._dw(None, None, None, None, 16, 16, accum=True, f16dy=True)
+        with pytest.raises(ValueError, match="f16dy=True.*f16b=True"):
+            step._dw(None, None, None, None, 16, 16, f16dy=True, f16b=True)
+
+
+def test_fp16_looped_bptt_loop_norm_matches_fp32(ctx):
+    """FP16 looped + BPTT + loop_norm + loop_inject exercises accum=True on FP16 MLP dW kernels."""
+    assert ctx.info["has_fp16"]
+    d32 = Dims(vocab_size=64, hidden=64, n_layers=4, n_heads=4, ffn=96, ctx=32, rope_theta=10000.0, eps=1e-5,
+               n_loops=3, n_prelude=1, n_coda=1, loop_inject=True, loop_norm=True, loop_bptt=2, fp16=False)
+    d16 = replace(d32, fp16=True)
+    b, t = 2, 16
+    rng = np.random.default_rng(20261202)
+    inp = rng.integers(0, d32.vocab_size, (b, t), dtype=np.int32)
+    tgt = rng.integers(0, d32.vocab_size, (b, t), dtype=np.int32)
+    with ctx.scope():
+        s32 = TrainStep(ctx, d32, b, t)
+        s16 = TrainStep(ctx, d16, b, t)
+        assert s16.fp16
+        assert s16.attn == "fused"
+        params = {n: rng.normal(0, 0.2, s).astype(np.float32) for n, s in s32.shapes.items()}
+        s32.set_params(params)
+        s16.set_params(params)
+        l32 = s32.loss(inp, tgt)
+        l16 = s16.loss(inp, tgt)
+        assert np.isfinite(l16)
+        assert abs(l16 - l32) / abs(l32) <= 1e-2
+        for name, shape in s32.shapes.items():
+            g32 = s32.grads[name].read(np.float32, int(np.prod(shape)))
+            g16 = s16.grads[name].read(np.float32, int(np.prod(shape)))
+            assert np.all(np.isfinite(g16)), f"{name} has non-finite grad"
+            err = np.linalg.norm(g16 - g32) / max(np.linalg.norm(g32), 1e-8)
+            assert err <= 5e-2, f"{name}: rel err {err:.2e}"
 
 

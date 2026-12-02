@@ -181,15 +181,12 @@ def _gemm_blocker(ctx: Ctx, d: Dims, batch: int, seq: int) -> str | None:
 def _resolve_attn(ctx: Ctx, d: Dims, batch: int, seq: int, attn: str) -> str:
     if attn not in ATTN_MODES:
         raise ValueError(f"attn={attn!r} must be one of {ATTN_MODES}")
-    if attn == "fused":
-        return attn
+    if attn in ("auto", "fused"):
+        return "fused"
     blocker = _gemm_blocker(ctx, d, batch, seq)
-    if attn == "gemm":
-        if blocker:
-            raise ValueError(f"attn='gemm': {blocker}")
-        return attn
-    fits = 4 * _attn_floats("gemm", d, batch, seq) <= ATTN_BUDGET_BYTES
-    return "gemm" if blocker is None and fits else "fused"
+    if blocker:
+        raise ValueError(f"attn='gemm': {blocker}")
+    return "gemm"
 
 
 class _Probe:
@@ -241,11 +238,11 @@ class TrainStep:
     that the op recorders or a dispatch grid reject (65535 workgroups per dimension), and any buffer
     over `ctx.info["max_alloc"]` bytes, raise ValueError before any buffer is allocated.
 
-    `attn` picks the causal attention: "gemm" runs it through the tiled GEMM kernels, with one row
+    `attn` picks the causal attention: "fused" runs LDS-tiled FlashAttention (attn_train.comp),
+    which keeps only the log-sum-exp. "gemm" runs it through the tiled GEMM kernels, with one row
     pass for the softmax and one for its backward, and keeps the probabilities of every block.
-    "fused" runs attn_train.comp, which keeps only the log-sum-exp. "auto" takes "gemm" when it
-    can and its extra buffers fit in ATTN_BUDGET_BYTES. `self.attn` is the path in use and
-    `attn_bytes` the device bytes it allocates beyond the shared buffers.
+    "auto" selects "fused" by default. `self.attn` is the path in use and `attn_bytes` the device
+    bytes it allocates beyond the shared buffers.
     """
 
     def __init__(self, ctx: Ctx, dims: Dims, batch: int, seq: int, attn: str = "auto"):
@@ -276,6 +273,9 @@ class TrainStep:
     def _floats(self, *shape: int) -> Buf:
         return self.ctx.buffer(4 * math.prod(shape))
 
+    def _f16(self, *shape: int) -> Buf:
+        return self.ctx.buffer(2 * math.prod(shape))
+
     def _w(self, name: str) -> Buf:
         return self.params[name]
 
@@ -296,10 +296,11 @@ class TrainStep:
         scores = m * d.n_heads * _score_pitch(self.seq) + SCORE_PAD
 
         def make_saved() -> Saved:
+            mlp_buf = self._f16 if self.fp16 else self._floats
             return Saved(self._floats(m, d.hidden),
                          self._floats(m * (d.hidden + 2 * hd) + (QKV_PAD if gemm else 0)),
                          self._floats(m, d.hidden), self._floats(m, d.hidden), self._floats(m, d.hidden),
-                         self._floats(m, 2 * d.ffn), self._floats(m, d.ffn),
+                         mlp_buf(m, 2 * d.ffn), mlp_buf(m, d.ffn),
                          *((None, self._floats(scores), self._floats(m, d.hidden)) if gemm
                            else (self._floats(m, d.n_heads), None, None)))
 
@@ -314,7 +315,8 @@ class TrainStep:
         self.logits = self.ctx.buffer(2 * m * d.vocab_size) if self.fp16 else self._floats(m, d.vocab_size)
         # Gradient scratch, shared by every block. `dh` holds one gradient at a time: barriers order its uses.
         self.dres, self.dmid, self.dh = (self._floats(m, d.hidden) for _ in range(3))
-        self.dact, self.dgu = self._floats(m, d.ffn), self._floats(m, 2 * d.ffn)
+        mlp_buf = self._f16 if self.fp16 else self._floats
+        self.dact, self.dgu = mlp_buf(m, d.ffn), mlp_buf(m, 2 * d.ffn)
         self.dqkv = self._floats(m, d.hidden + 2 * hd)
         self.rinv = self._floats(m)
         if d.n_loops > 1:
@@ -342,12 +344,20 @@ class TrainStep:
         if barrier:
             cmd.barrier()
 
-    def _fwd(self, cmd, w: Buf, x: Buf, y: Buf, n: int, k: int, barrier: bool = True, f16out: bool = False) -> None:
+    def _fwd(self, cmd, w: Buf, x: Buf, y: Buf, n: int, k: int, barrier: bool = True,
+             f16out: bool = False, f16a: bool = False) -> None:
         """y[m, n] = x[m, k] @ w[n, k].T"""
+        if f16a and f16out:
+            raise ValueError("f16a=True is not supported with f16out=True")
         bm, bn, _ = TILE
         bk = 32 if self.fp16 else 16
         if self.fp16:
-            pipe_name = f"gemm_fp_pkf16_f16out_{tile_name(TILE)}" if f16out else f"gemm_fp_pkf16_{tile_name(TILE)}"
+            if f16out:
+                pipe_name = f"gemm_fp_pkf16_f16out_{tile_name(TILE)}"
+            elif f16a:
+                pipe_name = f"gemm_fp_pkf16_f16a_{tile_name(TILE)}"
+            else:
+                pipe_name = f"gemm_fp_pkf16_{tile_name(TILE)}"
         else:
             pipe_name = f"gemm_f32_{tile_name(TILE)}"
         pipe = self.ctx.pipe(pipe_name)
@@ -358,12 +368,17 @@ class TrainStep:
             cmd.barrier()
 
     def _dx(self, cmd, dy: Buf, w: Buf, dx: Buf, n: int, k: int, barrier: bool = True,
-            f16dy: bool = False, scale: float = 1.0) -> None:
+            f16dy: bool = False, f16out: bool = False, scale: float = 1.0) -> None:
         """dx[m, k] = dy[m, n] @ w[n, k]"""
+        if f16dy and f16out:
+            raise ValueError("f16dy=True is not supported with f16out=True")
         bm, bn, _ = TILE
         bk = 32 if self.fp16 else 16
         if f16dy:
             pipe = self.ctx.pipe(f"gemm_bw_dx_pkf16_f16dy_{tile_name(TILE)}")
+            pc = push("IIIIIIIf", self.m, k, n, ceil_div(n, bk), n // 4, k // 4, k, scale)
+        elif f16out:
+            pipe = self.ctx.pipe(f"gemm_bw_dx_pkf16_f16out_{tile_name(TILE)}")
             pc = push("IIIIIIIf", self.m, k, n, ceil_div(n, bk), n // 4, k // 4, k, scale)
         else:
             pipe = self.ctx.pipe(f"gemm_bw_dx_pkf16_{tile_name(TILE)}" if self.fp16 else f"gemm_bw_dx_{tile_name(TILE)}")
@@ -373,16 +388,19 @@ class TrainStep:
             cmd.barrier()
 
     def _dw(self, cmd, dy: Buf, x: Buf, dw: Buf, n: int, k: int, barrier: bool = True, accum: bool = False,
-            f16dy: bool = False, scale: float = 1.0) -> None:
+            f16dy: bool = False, f16b: bool = False, scale: float = 1.0) -> None:
         """dw[n, k] = dy[m, n].T @ x[m, k] (or += when accum=True)."""
-        if accum and f16dy:
-            raise ValueError("accum=True is not supported with f16dy=True")
+        if f16dy and f16b:
+            raise ValueError("f16dy=True is not supported with f16b=True")
         bm, bn, _ = TILE
         bk = 32 if self.fp16 else 16
         suffix = "_accum" if accum else ""
         if f16dy:
             pipe = self.ctx.pipe(f"gemm_bw_dw{suffix}_pkf16_f16dy_{tile_name(TILE)}")
             pc = push("IIIIIIIf", n, k, self.m, ceil_div(self.m, bk), n // 4, k // 4, k, scale)
+        elif f16b:
+            pipe = self.ctx.pipe(f"gemm_bw_dw{suffix}_pkf16_f16b_{tile_name(TILE)}")
+            pc = push("IIIIIIII", n, k, self.m, ceil_div(self.m, bk), n // 4, k // 4, k, 0)
         else:
             fmt = "_pkf16" if self.fp16 else ""
             pipe = self.ctx.pipe(f"gemm_bw_dw{suffix}{fmt}_{tile_name(TILE)}")
@@ -518,9 +536,9 @@ class TrainStep:
                 self._op(cmd, "attn_fwd", [a.qkv, a.y, a.lse], **attn_dims)
             self._fwd(cmd, self._w(n + "attn.out.weight"), a.y, a.mid, h, h)
             self._op(cmd, "rmsnorm_res", [xs[step_idx], a.mid, p[n + "n2.weight"], a.h2], **norm_dims)
-            self._fwd(cmd, self._w(n + "mlp.gate_up.weight"), a.h2, a.gu, 2 * f, h)
-            self._op(cmd, "swiglu", [a.gu, a.act], M=m, F=f, lda=2 * f, ldo=f)
-            self._fwd(cmd, self._w(n + "mlp.down.weight"), a.act, xs[step_idx + 1], h, f)
+            self._fwd(cmd, self._w(n + "mlp.gate_up.weight"), a.h2, a.gu, 2 * f, h, f16out=self.fp16)
+            self._op(cmd, "swiglu_f16" if self.fp16 else "swiglu", [a.gu, a.act], M=m, F=f, lda=2 * f, ldo=f)
+            self._fwd(cmd, self._w(n + "mlp.down.weight"), a.act, xs[step_idx + 1], h, f, f16a=self.fp16)
             pending_res = a.mid
         self._op(cmd, "rmsnorm_res", [pending_res, xs[-1], p["norm.weight"], self.hf], **norm_dims)
         self._fwd(cmd, self._w("embed.weight"), self.hf, self.logits, v, h, f16out=self.fp16)
@@ -575,11 +593,15 @@ class TrainStep:
                     self._op(cmd, "axpy", [self.dg_tmp, g[name]], barrier=False, n=h, a=1.0)
 
             # dres is the gradient of this block's output, dmid of the mid residual.
-            dw(self.dres, a.act, n + "mlp.down.weight", h, f)
-            self._dx(cmd, self.dres, self._w(n + "mlp.down.weight"), self.dact, h, f)
-            self._op(cmd, "swiglu_bw", [a.gu, self.dact, self.dgu], M=m, F=f, lda=2 * f, ldo=f)
-            dw(self.dgu, a.h2, n + "mlp.gate_up.weight", 2 * f, h)
-            self._dx(cmd, self.dgu, self._w(n + "mlp.gate_up.weight"), self.dh, 2 * f, h)
+            self._dw(cmd, self.dres, a.act, g[n + "mlp.down.weight"], h, f, barrier=False, accum=acc, f16b=self.fp16)
+            self._dx(cmd, self.dres, self._w(n + "mlp.down.weight"), self.dact, h, f,
+                     f16out=self.fp16, scale=float(m))
+            self._op(cmd, "swiglu_bw_f16" if self.fp16 else "swiglu_bw", [a.gu, self.dact, self.dgu],
+                     M=m, F=f, lda=2 * f, ldo=f)
+            self._dw(cmd, self.dgu, a.h2, g[n + "mlp.gate_up.weight"], 2 * f, h, barrier=False, accum=acc,
+                     f16dy=self.fp16, scale=1.0 / m)
+            self._dx(cmd, self.dgu, self._w(n + "mlp.gate_up.weight"), self.dh, 2 * f, h,
+                     f16dy=self.fp16, scale=1.0 / m)
             self._op(cmd, "rmsnorm_bw_dx", [a.mid, p[n + "n2.weight"], self.dh, self.dmid, self.rinv], **norm_dims)
             dg(a.mid, self.dh, n + "n2.weight")
             self._op(cmd, "axpy", [self.dres, self.dmid], **flat)

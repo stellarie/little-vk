@@ -116,12 +116,14 @@ def _attn(d):
 
 def _attn_by_head(d):
     pc, m = _attn(d)
-    return pc, (d.fit("M", ceil_div(m * d["H"], 64)),)
+    t, h = d["T"], d["H"]
+    return pc, (d.fit("T", ceil_div(t, 64)), d.fit("H", h), d.fit("M", m // t))
 
 
 def _attn_by_row(d):
     pc, m = _attn(d)
-    return pc, (d.fit("M", ceil_div(m, 64)),)
+    t = d["T"]
+    return pc, (d.fit("T", ceil_div(t, 32)), d.fit("M", m // t))
 
 
 def _attn_rows(d):
@@ -208,6 +210,7 @@ OPS = {
     "attn_softmax_bw": Op("attn_softmax_bw", 2, _attn_rows),
     "copy_cols": Op("copy_cols", 2, _copy_cols),
     "swiglu": Op("act_swiglu", 2, _swiglu),
+    "swiglu_f16": Op("act_swiglu_f16", 2, _swiglu),
     "softmax_ce": Op("softmax_ce", 3, _softmax_ce),
     "softmax_ce_f16": Op("softmax_ce_f16", 3, _softmax_ce),
     "embed_scatter": Op("embed_scatter", 4, _embed_scatter),
@@ -217,6 +220,7 @@ OPS = {
     "attn_bw_row": Op("attn_bw_row", 5, _attn_by_head),
     "attn_bw_col": Op("attn_bw_col", 5, _attn_by_row),
     "swiglu_bw": Op("act_swiglu_bw", 3, _swiglu_bw),
+    "swiglu_bw_f16": Op("act_swiglu_bw_f16", 3, _swiglu_bw),
     "axpy": Op("axpy", 2, _axpy),
     "sumsq": Op("sumsq", 2, _sumsq),
     "adamw": Op("adamw", 4, _adamw),

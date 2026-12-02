@@ -317,6 +317,7 @@ quant_rows_swiglu|quant_rows.comp|5|16|SWIGLU=1
 moe_combine|moe_combine.comp|4|20|
 moe_combine_shared|moe_combine.comp|4|20|HAS_SHARED=1
 act_swiglu|act_swiglu.comp|2|20|
+act_swiglu_f16|act_swiglu.comp|2|20|FP16_IO=1
 rmsnorm|rmsnorm.comp|6|16|
 rmsnorm_q|rmsnorm.comp|6|16|QUANT=1
 rmsnorm_res|rmsnorm.comp|4|16|RES_ADD=1
@@ -337,11 +338,17 @@ attn_softmax|attn_rows.comp|1|24|SOFTMAX=1
 attn_softmax_bw|attn_rows.comp|2|24|SOFTMAX_BW=1
 copy_cols|attn_rows.comp|2|12|COPY=1
 act_swiglu_bw|act_swiglu_bw.comp|3|12|
+act_swiglu_bw_f16|act_swiglu_bw.comp|3|12|FP16_IO=1
 softmax_ce|softmax_ce.comp|3|16|
 softmax_ce_f16|softmax_ce.comp|3|16|FP16_IO=1
 gemm_fp_pkf16_f16out_b64x64_t8|gemm_fp.comp|6|32|BM=64 BN=64 TM=8 PK_F16=1 FP16_OUT=1
+gemm_fp_pkf16_f16a_b64x64_t8|gemm_fp.comp|6|32|BM=64 BN=64 TM=8 PK_F16=1 FP16_A=1
 gemm_bw_dx_pkf16_f16dy_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DX=1 PK_F16=1 FP16_DY=1
+gemm_bw_dx_pkf16_f16out_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DX=1 PK_F16=1 FP16_OUT=1
 gemm_bw_dw_pkf16_f16dy_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DW=1 PK_F16=1 FP16_DY=1
+gemm_bw_dw_accum_pkf16_f16dy_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DW=1 ACCUM=1 PK_F16=1 FP16_DY=1
+gemm_bw_dw_pkf16_f16b_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DW=1 PK_F16=1 FP16_B=1
+gemm_bw_dw_accum_pkf16_f16b_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DW=1 ACCUM=1 PK_F16=1 FP16_B=1
 sumsq|sumsq.comp|2|4|
 adamw|adamw.comp|4|40|
 f32_to_f16|f32_to_f16.comp|2|4|
