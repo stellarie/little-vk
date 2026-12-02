@@ -8,7 +8,7 @@ layout(local_size_x = 64) in;
 layout(std430, binding = 0) buffer L { float logits[]; };
 layout(std430, binding = 1) readonly buffer T { int tgt[]; };
 layout(std430, binding = 2) buffer Loss { float loss[]; };
-layout(push_constant) uniform P { uint V; uint ldl; float scale; } pc;
+layout(push_constant) uniform P { uint V; uint ldl; float scale; uint valid_v; } pc;
 
 // One slot per subgroup of the 64 invocations covers any subgroup size.
 shared float sh[64];
@@ -40,15 +40,26 @@ void main()
     uint t = gl_LocalInvocationID.x;
     uint m = gl_WorkGroupID.x;
     uint base = m * pc.ldl;
+    int raw_tgt = tgt[m];
+    if (raw_tgt < 0) {
+        if (t == 0u) loss[m] = 0.0;
+        for (uint v = t; v < pc.V; v += 64u) logits[base + v] = 0.0;
+        return;
+    }
+    uint lim = (pc.valid_v > 0u && pc.valid_v < pc.V) ? pc.valid_v : pc.V;
     float mx = -3.0e38;
-    for (uint v = t; v < pc.V; v += 64u) mx = max(mx, logits[base + v]);
+    for (uint v = t; v < lim; v += 64u) mx = max(mx, logits[base + v]);
     mx = group_max(mx);
     float sum = 0.0;
-    for (uint v = t; v < pc.V; v += 64u) sum += exp(logits[base + v] - mx);
+    for (uint v = t; v < lim; v += 64u) sum += exp(logits[base + v] - mx);
     float lse = mx + log(group_sum(sum));
-    uint target = uint(tgt[m]);
+    uint target = uint(raw_tgt);
     // The invocation that owns the target logit reads it before it overwrites it.
     for (uint v = t; v < pc.V; v += 64u) {
+        if (v >= lim) {
+            logits[base + v] = 0.0;
+            continue;
+        }
         float x = logits[base + v];
         float p = exp(x - lse);
         if (v == target) {

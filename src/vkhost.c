@@ -50,6 +50,8 @@ const char *vkh_last_error(void) { return g_err; }
     X(vkDestroyDescriptorSetLayout)                                                         \
     X(vkCreatePipelineLayout)                                                               \
     X(vkDestroyPipelineLayout)                                                              \
+    X(vkCreatePipelineCache)                                                                \
+    X(vkDestroyPipelineCache)                                                               \
     X(vkCreateComputePipelines)                                                             \
     X(vkDestroyPipeline)                                                                    \
     X(vkCreateCommandPool)                                                                  \
@@ -108,6 +110,7 @@ struct vkh_ctx {
     uint32_t qfam;
     VkPhysicalDeviceMemoryProperties mem;
     VkCommandPool pool;
+    VkPipelineCache pcache;
     VkCommandBuffer xfer_cb;
     VkFence fence;
     vkh_buf *staging;
@@ -128,6 +131,7 @@ struct vkh_cmd {
     vkh_pipe *bound;
     int ndisp;
     int recording;
+    int has_ts;
 };
 
 #define VK_CHECK(call, what)                                                                \
@@ -352,9 +356,23 @@ vkh_ctx *vkh_create(int device_index, int queue_mode, int layers_off)
     cai.commandPool = c->pool;
     cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cai.commandBufferCount = 1;
-    c->vkAllocateCommandBuffers(c->dev, &cai, &c->xfer_cb);
+    if (c->vkAllocateCommandBuffers(c->dev, &cai, &c->xfer_cb) != VK_SUCCESS) {
+        set_err("vkAllocateCommandBuffers failed");
+        destroy_ctx_partial(c);
+        return NULL;
+    }
     VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    c->vkCreateFence(c->dev, &fci, NULL, &c->fence);
+    if (c->vkCreateFence(c->dev, &fci, NULL, &c->fence) != VK_SUCCESS) {
+        set_err("vkCreateFence failed");
+        destroy_ctx_partial(c);
+        return NULL;
+    }
+    VkPipelineCacheCreateInfo pci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    if (c->vkCreatePipelineCache(c->dev, &pci, NULL, &c->pcache) != VK_SUCCESS) {
+        set_err("vkCreatePipelineCache failed");
+        destroy_ctx_partial(c);
+        return NULL;
+    }
 
     vkh_info *in = &c->info;
     snprintf(in->name, sizeof in->name, "%s", p2.properties.deviceName);
@@ -410,6 +428,7 @@ static void destroy_ctx_partial(vkh_ctx *c)
     if (c->dev) {
         if (c->vkDeviceWaitIdle) c->vkDeviceWaitIdle(c->dev);
         if (c->staging) vkh_buf_destroy(c, c->staging);
+        if (c->pcache) c->vkDestroyPipelineCache(c->dev, c->pcache, NULL);
         if (c->fence) c->vkDestroyFence(c->dev, c->fence, NULL);
         if (c->pool) c->vkDestroyCommandPool(c->dev, c->pool, NULL);
         c->vkDestroyDevice(c->dev, NULL);
@@ -505,7 +524,13 @@ vkh_buf *vkh_buf_create(vkh_ctx *c, uint64_t bytes, int host_visible)
         free(b);
         return NULL;
     }
-    c->vkBindBufferMemory(c->dev, b->buf, b->mem, 0);
+    if (c->vkBindBufferMemory(c->dev, b->buf, b->mem, 0) != VK_SUCCESS) {
+        set_err("vkBindBufferMemory failed");
+        c->vkFreeMemory(c->dev, b->mem, NULL);
+        c->vkDestroyBuffer(c->dev, b->buf, NULL);
+        free(b);
+        return NULL;
+    }
     if (host_visible) {
         if (c->vkMapMemory(c->dev, b->mem, 0, VK_WHOLE_SIZE, 0, &b->map) != VK_SUCCESS) {
             set_err("vkMapMemory failed");
@@ -582,7 +607,7 @@ static int run_xfer(vkh_ctx *c, int dir_to_device, vkh_buf *dst_or_src, uint64_t
 
 int vkh_buf_write(vkh_ctx *c, vkh_buf *b, uint64_t off, const void *src, uint64_t bytes)
 {
-    if (off + bytes > b->size) {
+    if (off > b->size || bytes > b->size - off) {
         set_err("write past end");
         return -1;
     }
@@ -604,7 +629,7 @@ int vkh_buf_write(vkh_ctx *c, vkh_buf *b, uint64_t off, const void *src, uint64_
 
 int vkh_buf_read(vkh_ctx *c, vkh_buf *b, uint64_t off, void *dst, uint64_t bytes)
 {
-    if (off + bytes > b->size) {
+    if (off > b->size || bytes > b->size - off) {
         set_err("read past end");
         return -1;
     }
@@ -626,16 +651,31 @@ int vkh_buf_read(vkh_ctx *c, vkh_buf *b, uint64_t off, void *dst, uint64_t bytes
 
 int vkh_buf_fill(vkh_ctx *c, vkh_buf *b, uint64_t off, uint64_t bytes, uint32_t value)
 {
+    if (off > b->size || bytes > b->size - off) {
+        set_err("fill past end");
+        return -1;
+    }
+    if ((off & 3u) || (bytes & 3u)) {
+        set_err("fill offset and size must be 4-byte aligned");
+        return -1;
+    }
+    if (bytes == 0) return 0;
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK_CHECK(c->vkResetCommandBuffer(c->xfer_cb, 0), "reset xfer");
     VK_CHECK(c->vkBeginCommandBuffer(c->xfer_cb, &bi), "begin xfer");
-    c->vkCmdFillBuffer(c->xfer_cb, b->buf, off, bytes, value);
     VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    c->vkCmdPipelineBarrier(c->xfer_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            0, 1, &mb, 0, NULL, 0, NULL);
+    c->vkCmdFillBuffer(c->xfer_cb, b->buf, off, bytes, value);
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    c->vkCmdPipelineBarrier(c->xfer_cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-                            1, &mb, 0, NULL, 0, NULL);
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT;
+    c->vkCmdPipelineBarrier(c->xfer_cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0,
+                            NULL, 0, NULL);
     VK_CHECK(c->vkEndCommandBuffer(c->xfer_cb), "end xfer");
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
@@ -722,7 +762,7 @@ vkh_pipe *vkh_pipe_create(vkh_ctx *c, const void *spv, size_t spv_bytes, int n_b
     cpi.stage.pName = "main";
     if (required_subgroup) cpi.stage.pNext = &rss;
     cpi.layout = p->pl;
-    VkResult r = c->vkCreateComputePipelines(c->dev, VK_NULL_HANDLE, 1, &cpi, NULL, &p->p);
+    VkResult r = c->vkCreateComputePipelines(c->dev, c->pcache, 1, &cpi, NULL, &p->p);
     if (r != VK_SUCCESS) {
         set_err("vkCreateComputePipelines failed: %d", (int)r);
         vkh_pipe_destroy(c, p);
@@ -785,8 +825,11 @@ int vkh_cmd_begin(vkh_cmd *m, int simultaneous)
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = simultaneous ? VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT : 0;
     VK_CHECK(c->vkBeginCommandBuffer(m->cb, &bi), "begin cmd");
-    c->vkCmdResetQueryPool(m->cb, m->qp, 0, 2);
-    c->vkCmdWriteTimestamp(m->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, m->qp, 0);
+    m->has_ts = (!simultaneous && c->ts_bits != 0);
+    if (m->has_ts) {
+        c->vkCmdResetQueryPool(m->cb, m->qp, 0, 2);
+        c->vkCmdWriteTimestamp(m->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, m->qp, 0);
+    }
     m->bound = NULL;
     m->ndisp = 0;
     m->recording = 1;
@@ -808,9 +851,15 @@ static int push_and_bind(vkh_cmd *m, vkh_pipe *p, vkh_buf *const *bufs, const ui
     VkDescriptorBufferInfo bi[VKH_MAX_BUFS];
     VkWriteDescriptorSet w[VKH_MAX_BUFS];
     for (int i = 0; i < p->n_bufs; i++) {
+        uint64_t off = offsets ? offsets[i] : 0;
+        if (off >= bufs[i]->size) {
+            set_err("binding %d offset %llu >= buffer size %llu", i, (unsigned long long)off,
+                    (unsigned long long)bufs[i]->size);
+            return -1;
+        }
         bi[i].buffer = bufs[i]->buf;
-        bi[i].offset = offsets ? offsets[i] : 0;
-        bi[i].range = bufs[i]->size - bi[i].offset;
+        bi[i].offset = off;
+        bi[i].range = bufs[i]->size - off;
         memset(&w[i], 0, sizeof w[i]);
         w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w[i].dstBinding = (uint32_t)i;
@@ -863,6 +912,69 @@ int vkh_cmd_copy_to_host(vkh_cmd *m, vkh_buf *src, uint64_t so, vkh_buf *dst, ui
     return 0;
 }
 
+VKH_API int vkh_cmd_copy_buf(vkh_cmd *m, vkh_buf *src, uint64_t so, vkh_buf *dst, uint64_t dof,
+                             uint64_t bytes)
+{
+    if (!m->recording) {
+        set_err("cmd not recording");
+        return -1;
+    }
+    if (so > src->size || bytes > src->size - so || dof > dst->size || bytes > dst->size - dof) {
+        set_err("copy_buf past end");
+        return -1;
+    }
+    if (bytes == 0) return 0;
+    VkBufferCopy rg = {so, dof, bytes};
+    m->ctx->vkCmdCopyBuffer(m->cb, src->buf, dst->buf, 1, &rg);
+    return 0;
+}
+
+VKH_API int vkh_cmd_fill_buf(vkh_cmd *m, vkh_buf *dst, uint64_t off, uint64_t bytes, uint32_t value)
+{
+    if (!m->recording) {
+        set_err("cmd not recording");
+        return -1;
+    }
+    if (off > dst->size || bytes > dst->size - off) {
+        set_err("fill_buf past end");
+        return -1;
+    }
+    if ((off & 3u) || (bytes & 3u)) {
+        set_err("fill_buf offset and size must be 4-byte aligned");
+        return -1;
+    }
+    if (bytes == 0) return 0;
+    m->ctx->vkCmdFillBuffer(m->cb, dst->buf, off, bytes, value);
+    return 0;
+}
+
+VKH_API int vkh_cmd_transfer_barrier(vkh_cmd *m, int after)
+{
+    if (!m->recording) {
+        set_err("cmd not recording");
+        return -1;
+    }
+    vkh_ctx *c = m->ctx;
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    if (!after) {
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        c->vkCmdPipelineBarrier(m->cb,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    } else {
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                           VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT;
+        c->vkCmdPipelineBarrier(m->cb,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                    VK_PIPELINE_STAGE_HOST_BIT,
+                                0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    return 0;
+}
+
 int vkh_cmd_dispatch_n(vkh_cmd *m, vkh_pipe *p, vkh_buf *const *bufs, const uint64_t *offsets,
                        const void *push, uint32_t gx, uint32_t gy, uint32_t gz, int count, int barrier)
 {
@@ -878,7 +990,7 @@ int vkh_cmd_dispatch_n(vkh_cmd *m, vkh_pipe *p, vkh_buf *const *bufs, const uint
 int vkh_cmd_end(vkh_cmd *m)
 {
     vkh_ctx *c = m->ctx;
-    c->vkCmdWriteTimestamp(m->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m->qp, 1);
+    if (m->has_ts) c->vkCmdWriteTimestamp(m->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m->qp, 1);
     VK_CHECK(c->vkEndCommandBuffer(m->cb), "end cmd");
     m->recording = 0;
     return 0;
@@ -909,6 +1021,10 @@ int vkh_wait_idle(vkh_ctx *c)
 
 double vkh_cmd_gpu_us(vkh_ctx *c, vkh_cmd *m)
 {
+    if (!m->has_ts) {
+        set_err("timestamps unavailable for this command buffer");
+        return -1.0;
+    }
     uint64_t ts[2] = {0, 0};
     VkResult r = c->vkGetQueryPoolResults(c->dev, m->qp, 0, 2, sizeof ts, ts, 8,
                                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
@@ -928,6 +1044,11 @@ double vkh_cmd_gpu_us(vkh_ctx *c, vkh_cmd *m)
 int vkh_bench_submit(vkh_ctx *c, vkh_cmd *m, int iters, int mode, vkh_buf *rb, uint64_t readback_bytes,
                      double *per_iter_us, double *wall_s, double *cpu_s)
 {
+    if (iters <= 0) {
+        *wall_s = 0.0;
+        *cpu_s = 0.0;
+        return 0;
+    }
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &m->cb;

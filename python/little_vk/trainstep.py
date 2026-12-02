@@ -54,6 +54,18 @@ class Dims:
     ctx: int
     rope_theta: float
     eps: float
+    n_loops: int = 1
+    n_prelude: int = 0
+    n_coda: int = 0
+    loop_inject: bool = False
+    loop_norm: bool = False
+    loop_bptt: int = 0
+    valid_vocab: int = 0
+    fp16: bool = False
+
+    @property
+    def effective_layers(self) -> int:
+        return self.n_prelude + (self.n_layers - self.n_prelude - self.n_coda) * self.n_loops + self.n_coda
 
 
 class Saved(NamedTuple):
@@ -80,12 +92,20 @@ def _validate(d: Dims, batch: int, seq: int) -> None:
     need(batch >= 1, f"batch={batch} must be at least 1")
     need(1 <= seq <= d.ctx, f"seq={seq} must be in 1..ctx={d.ctx}")
     need(d.n_layers >= 1, f"n_layers={d.n_layers} must be at least 1")
+    need(d.n_loops >= 1, f"n_loops={d.n_loops} must be at least 1")
+    need(d.n_prelude >= 0, f"n_prelude={d.n_prelude} must be at least 0")
+    need(d.n_coda >= 0, f"n_coda={d.n_coda} must be at least 0")
+    need(d.loop_bptt >= 0, f"loop_bptt={d.loop_bptt} must be at least 0")
+    if d.n_loops > 1:
+        need(d.n_prelude + d.n_coda < d.n_layers,
+             f"n_prelude ({d.n_prelude}) + n_coda ({d.n_coda}) must be < n_layers ({d.n_layers}) when n_loops > 1")
     need(d.n_heads >= 1 and d.hidden % d.n_heads == 0, f"n_heads={d.n_heads} must divide hidden={d.hidden}")
     hd = d.hidden // d.n_heads
     need(hd % 2 == 0 and 2 <= hd <= MAX_HEAD_DIM, f"head_dim={hd} must be even and in 2..{MAX_HEAD_DIM}")
-    for name, v in (("hidden", d.hidden), ("ffn", d.ffn), ("vocab_size", d.vocab_size),
-                    ("qkv width", d.hidden + 2 * hd)):
+    for name, v in (("hidden", d.hidden), ("ffn", d.ffn), ("qkv width", d.hidden + 2 * hd)):
         need(v > 0 and v % ALIGN == 0, f"{name}={v} must be a positive multiple of {ALIGN}")
+    need(d.vocab_size > 0 and d.vocab_size % 4 == 0, f"vocab_size={d.vocab_size} must be a positive multiple of 4")
+    need(0 <= d.valid_vocab <= d.vocab_size, f"valid_vocab={d.valid_vocab} must be in 0..vocab_size={d.vocab_size}")
 
 
 def _shapes(d: Dims) -> dict[str, tuple]:
@@ -96,6 +116,8 @@ def _shapes(d: Dims) -> dict[str, tuple]:
         shapes |= {n + "n1.weight": (h,), n + "attn.qkv.weight": (h + 2 * hd, h), n + "attn.out.weight": (h, h),
                    n + "n2.weight": (h,), n + "mlp.gate_up.weight": (2 * d.ffn, h),
                    n + "mlp.down.weight": (h, d.ffn)}
+    if d.loop_norm:
+        shapes["loop_norm.weight"] = (h,)
     return shapes | {"norm.weight": (h,)}
 
 
@@ -104,14 +126,35 @@ def _score_pitch(seq: int) -> int:
     return ceil_div(seq, 4) * 4
 
 
+def _schedule(d: Dims) -> list[tuple[int, int, int, bool]]:
+    """Return (step_idx, block_idx, loop_idx, is_core_start) in execution order."""
+    p, core_end = d.n_prelude, d.n_layers - d.n_coda
+    out: list[tuple[int, int, int, bool]] = []
+    step = 0
+    for b in range(p):
+        out.append((step, b, 0, False))
+        step += 1
+    for r in range(d.n_loops):
+        for idx, b in enumerate(range(p, core_end)):
+            out.append((step, b, r, idx == 0))
+            step += 1
+    for b in range(core_end, d.n_layers):
+        out.append((step, b, 0, False))
+        step += 1
+    return out
+
+
 def _attn_floats(mode: str, d: Dims, batch: int, seq: int) -> int:
     """Floats that an attention path allocates beyond what both paths share."""
+    bptt_start = max(0, d.n_loops - d.loop_bptt) if d.loop_bptt > 0 else 0
+    n_core = d.n_layers - d.n_prelude - d.n_coda
+    n_saved = d.effective_layers - bptt_start * n_core + (1 if bptt_start > 0 else 0)
     m, nh = batch * seq, d.n_heads
     if mode == "fused":
-        return (d.n_layers + 1) * m * nh  # lse of each block, and c
+        return (n_saved + 1) * m * nh  # lse of each saved slot, and c
     scores = m * nh * _score_pitch(seq) + SCORE_PAD
-    # Per block: the probabilities, the packed q and the qkv padding. Shared: dS and the packed dq.
-    return d.n_layers * (scores + m * d.hidden + QKV_PAD) + scores + m * d.hidden
+    # Per saved slot: the probabilities, the packed q and the qkv padding. Shared: dS and the packed dq.
+    return n_saved * (scores + m * d.hidden + QKV_PAD) + scores + m * d.hidden
 
 
 def _gemm_blocker(ctx: Ctx, d: Dims, batch: int, seq: int) -> str | None:
@@ -178,6 +221,9 @@ class _Probe:
     def barrier(self) -> "_Probe":
         return self
 
+    def transfer_barrier(self, after: bool = False) -> "_Probe":
+        return self
+
     def end(self) -> "_Probe":
         return self
 
@@ -207,6 +253,8 @@ class TrainStep:
         self.attn = _resolve_attn(ctx, dims, batch, seq, attn)
         self.attn_bytes = 4 * _attn_floats(self.attn, dims, batch, seq)
         self.dims, self.batch, self.seq = dims, batch, seq
+        self.bptt_start = max(0, dims.n_loops - dims.loop_bptt) if dims.loop_bptt > 0 else 0
+        self.fp16 = bool(dims.fp16 and ctx.info.get("has_fp16", 0))
         self.m = batch * seq
         self.shapes = _shapes(dims)
         # The first pass records into a probe, so a dimension that an op recorder or a dispatch grid rejects,
@@ -217,36 +265,51 @@ class TrainStep:
             raise ValueError(f"a buffer of {probe.largest} bytes is over the limit of "
                              f"{ctx.info['max_alloc']} bytes per buffer")
         self.ctx = ctx
-        self.cmd = self._build()
+        self.cmd, self.eval_cmd = self._build()
 
     def _build(self):
         self.params = {n: self._floats(*s) for n, s in self.shapes.items()}
         self.grads = {n: self._floats(*s) for n, s in self.shapes.items()}
         self._alloc()
-        return self._record()
+        return self._record(), self._record_eval()
 
     def _floats(self, *shape: int) -> Buf:
         return self.ctx.buffer(4 * math.prod(shape))
 
+    def _w(self, name: str) -> Buf:
+        return self.params[name]
+
     def _alloc(self) -> None:
         d, m = self.dims, self.m
         hd = d.hidden // d.n_heads
-        # int32 ids take as many bytes as float32.
-        self.tok, self.tgt, self.rows, self.ofs = (self._floats(n) for n in (m, m, m, d.vocab_size + 1))
-        self.row_loss = self._floats(m)
+        # int32 ids take as many bytes as float32. Host-visible so loss() needs only 1 sync submit.
+        self.tok, self.tgt, self.rows, self.ofs = (self.ctx.buffer(4 * n, host=True)
+                                                   for n in (m, m, m, d.vocab_size + 1))
+        self.row_loss = self.ctx.buffer(4 * m, host=True)
         ang = np.arange(self.seq)[:, None] * d.rope_theta ** (-np.arange(0, hd, 2) / hd)[None, :]
         self.cos, self.sin = (self.ctx.upload(f(ang).astype(np.float32)) for f in (np.cos, np.sin))
         self.dummy = self.ctx.buffer(256)
-        # xs[i] is the input of block i, and xs[-1] feeds the final norm.
-        self.xs = [self._floats(m, d.hidden) for _ in range(d.n_layers + 1)]
+        # xs[i] is the input of step i, and xs[-1] feeds the final norm.
+        eff = d.effective_layers
+        self.xs = [self._floats(m, d.hidden) for _ in range(eff + 1)]
         gemm = self.attn == "gemm"
         scores = m * d.n_heads * _score_pitch(self.seq) + SCORE_PAD
-        self.saved = [Saved(self._floats(m, d.hidden), self._floats(m * (d.hidden + 2 * hd) + (QKV_PAD if gemm else 0)),
-                            self._floats(m, d.hidden), self._floats(m, d.hidden), self._floats(m, d.hidden),
-                            self._floats(m, 2 * d.ffn), self._floats(m, d.ffn),
-                            *((None, self._floats(scores), self._floats(m, d.hidden)) if gemm
-                              else (self._floats(m, d.n_heads), None, None)))
-                      for _ in range(d.n_layers)]
+
+        def make_saved() -> Saved:
+            return Saved(self._floats(m, d.hidden),
+                         self._floats(m * (d.hidden + 2 * hd) + (QKV_PAD if gemm else 0)),
+                         self._floats(m, d.hidden), self._floats(m, d.hidden), self._floats(m, d.hidden),
+                         self._floats(m, 2 * d.ffn), self._floats(m, d.ffn),
+                         *((None, self._floats(scores), self._floats(m, d.hidden)) if gemm
+                           else (self._floats(m, d.n_heads), None, None)))
+
+        if self.bptt_start > 0:
+            p_end, core_end = d.n_prelude, d.n_layers - d.n_coda
+            scratch = make_saved()
+            self.saved = [scratch if (p_end <= b < core_end and r < self.bptt_start) else make_saved()
+                          for _, b, r, _ in _schedule(d)]
+        else:
+            self.saved = [make_saved() for _ in range(eff)]
         self.hf = self._floats(m, d.hidden)
         self.logits = self._floats(m, d.vocab_size)
         # Gradient scratch, shared by every block. `dh` holds one gradient at a time: barriers order its uses.
@@ -254,37 +317,62 @@ class TrainStep:
         self.dact, self.dgu = self._floats(m, d.ffn), self._floats(m, 2 * d.ffn)
         self.dqkv = self._floats(m, d.hidden + 2 * hd)
         self.rinv = self._floats(m)
+        if d.n_loops > 1:
+            self.dg_tmp = self._floats(d.hidden)
+            self.de = self._floats(m, d.hidden) if d.loop_inject else None
+        else:
+            self.dg_tmp = self.de = None
+        if d.loop_norm and d.n_loops > 1:
+            scratch_ln = self._floats(m, d.hidden) if self.bptt_start > 1 else None
+            self.loop_x = {r: (scratch_ln if r < self.bptt_start else self._floats(m, d.hidden))
+                           for r in range(1, d.n_loops)}
+            self.zeros_h = None
+        elif d.loop_norm:
+            self.loop_x = {}
+            self.zeros_h = self.ctx.upload(np.zeros(d.hidden, dtype=np.float32))
+        else:
+            self.loop_x = {}
+            self.zeros_h = None
         # dS of the GEMM attention, and its dq before it moves into dqkv. The fused path needs c.
         self.ds, self.dq = (self._floats(scores), self._floats(m, d.hidden)) if gemm else (None, None)
         self.c = None if gemm else self._floats(m, d.n_heads)
 
-    def _op(self, cmd, op: str, bufs, **dims) -> None:
+    def _op(self, cmd, op: str, bufs, barrier: bool = True, **dims) -> None:
         record(cmd, op, bufs, dims)
-        cmd.barrier()
+        if barrier:
+            cmd.barrier()
 
-    def _fwd(self, cmd, w: Buf, x: Buf, y: Buf, n: int, k: int) -> None:
+    def _fwd(self, cmd, w: Buf, x: Buf, y: Buf, n: int, k: int, barrier: bool = True) -> None:
         """y[m, n] = x[m, k] @ w[n, k].T"""
         bm, bn, _ = TILE
-        cmd.dispatch(self.ctx.pipe(f"gemm_f32_{tile_name(TILE)}"), [w, x, y, *[self.dummy] * 3],
+        pipe = self.ctx.pipe(f"gemm_fp_pkf16_{tile_name(TILE)}" if self.fp16 else f"gemm_f32_{tile_name(TILE)}")
+        cmd.dispatch(pipe, [w, x, y, *[self.dummy] * 3],
                      push("IIIIIIII", n, self.m, k // 16, k // 4, k // 4, n, 0, 0),
                      (ceil_div(n, bn), ceil_div(self.m, bm)))
-        cmd.barrier()
+        if barrier:
+            cmd.barrier()
 
-    def _dx(self, cmd, dy: Buf, w: Buf, dx: Buf, n: int, k: int) -> None:
+    def _dx(self, cmd, dy: Buf, w: Buf, dx: Buf, n: int, k: int, barrier: bool = True) -> None:
         """dx[m, k] = dy[m, n] @ w[n, k]"""
         bm, bn, _ = TILE
-        cmd.dispatch(self.ctx.pipe(f"gemm_bw_dx_{tile_name(TILE)}"), [dy, w, dx],
+        pipe = self.ctx.pipe(f"gemm_bw_dx_pkf16_{tile_name(TILE)}" if self.fp16 else f"gemm_bw_dx_{tile_name(TILE)}")
+        cmd.dispatch(pipe, [dy, w, dx],
                      push("IIIIIIII", self.m, k, n, ceil_div(n, 16), n // 4, k // 4, k, 0),
                      (ceil_div(k, bn), ceil_div(self.m, bm)))
-        cmd.barrier()
+        if barrier:
+            cmd.barrier()
 
-    def _dw(self, cmd, dy: Buf, x: Buf, dw: Buf, n: int, k: int) -> None:
-        """dw[n, k] = dy[m, n].T @ x[m, k]. Writes dw, does not add."""
+    def _dw(self, cmd, dy: Buf, x: Buf, dw: Buf, n: int, k: int, barrier: bool = True, accum: bool = False) -> None:
+        """dw[n, k] = dy[m, n].T @ x[m, k] (or += when accum=True)."""
         bm, bn, _ = TILE
-        cmd.dispatch(self.ctx.pipe(f"gemm_bw_dw_{tile_name(TILE)}"), [dy, x, dw],
+        suffix = "_accum" if accum else ""
+        fmt = "_pkf16" if self.fp16 else ""
+        pipe = self.ctx.pipe(f"gemm_bw_dw{suffix}{fmt}_{tile_name(TILE)}")
+        cmd.dispatch(pipe, [dy, x, dw],
                      push("IIIIIIII", n, k, self.m, ceil_div(self.m, 16), n // 4, k // 4, k, 0),
                      (ceil_div(k, bn), ceil_div(n, bm)))
-        cmd.barrier()
+        if barrier:
+            cmd.barrier()
 
     def _nt(self, cmd, w: Buf, x: Buf, y: Buf, offs, rows: int, n: int, k: int, ldx: int, ldw: int, ldy: int) -> None:
         """y[rows, n] = x[rows, k] @ w[n, k].T on views that start `offs` floats into (w, x, y). No barrier."""
@@ -364,6 +452,60 @@ class TrainStep:
         cmd.barrier()
         self._op(cmd, "copy_cols", [self.dq, dqkv], M=self.m, K=h, lds=h, ldd=pitch)
 
+    def _record_forward(self, cmd) -> None:
+        d, m, t = self.dims, self.m, self.seq
+        h, f, v, nh = d.hidden, d.ffn, d.vocab_size, d.n_heads
+        hd = h // nh
+        q = h + 2 * hd
+        p, xs = self.params, self.xs
+        norm_dims = {"M": m, "K": h, "eps": d.eps}
+        attn_dims = {"M": m, "T": t, "H": nh, "hd": hd, "ld": q, "ldy": h}
+        rope_dims = {"M": m, "T": t, "heads": nh + 1, "hd": hd, "ld": q}
+        flat = {"n": m * h, "a": 1.0}
+
+        sched = _schedule(d)
+        self._op(cmd, "embed_rows", [p["embed.weight"], self.tok, xs[0]], M=m, H=h, ldemb=h, ldx=h)
+        pending_res: Buf | None = None
+        for step_idx, block_idx, loop_idx, is_core_start in sched:
+            a, n = self.saved[step_idx], f"blocks.{block_idx}."
+            if d.loop_norm and is_core_start and loop_idx > 0:
+                if pending_res is not None:
+                    self._op(cmd, "axpy", [pending_res, xs[step_idx]], **flat)
+                if d.loop_inject:
+                    self._op(cmd, "axpy", [xs[d.n_prelude], xs[step_idx]], **flat)
+                self._op(cmd, "copy_cols", [xs[step_idx], self.loop_x[loop_idx]], M=m, K=h, lds=h, ldd=h)
+                self._op(cmd, "rmsnorm", [self.loop_x[loop_idx], p["loop_norm.weight"], xs[step_idx]], **norm_dims)
+                self._op(cmd, "rmsnorm", [xs[step_idx], p[n + "n1.weight"], a.h1], **norm_dims)
+            elif d.loop_inject and is_core_start and loop_idx > 0:
+                if pending_res is not None:
+                    self._op(cmd, "axpy", [pending_res, xs[step_idx]], **flat)
+                self._op(cmd, "rmsnorm_res", [xs[d.n_prelude], xs[step_idx], p[n + "n1.weight"], a.h1], **norm_dims)
+            elif pending_res is not None:
+                self._op(cmd, "rmsnorm_res", [pending_res, xs[step_idx], p[n + "n1.weight"], a.h1], **norm_dims)
+            else:
+                self._op(cmd, "rmsnorm", [xs[step_idx], p[n + "n1.weight"], a.h1], **norm_dims)
+            self._fwd(cmd, self._w(n + "attn.qkv.weight"), a.h1, a.qkv, q, h)
+            self._op(cmd, "rope", [a.qkv, self.cos, self.sin], **rope_dims)
+            if self.attn == "gemm":
+                self._attn_fwd_gemm(cmd, a)
+            else:
+                self._op(cmd, "attn_fwd", [a.qkv, a.y, a.lse], **attn_dims)
+            self._fwd(cmd, self._w(n + "attn.out.weight"), a.y, a.mid, h, h)
+            self._op(cmd, "rmsnorm_res", [xs[step_idx], a.mid, p[n + "n2.weight"], a.h2], **norm_dims)
+            self._fwd(cmd, self._w(n + "mlp.gate_up.weight"), a.h2, a.gu, 2 * f, h)
+            self._op(cmd, "swiglu", [a.gu, a.act], M=m, F=f, lda=2 * f, ldo=f)
+            self._fwd(cmd, self._w(n + "mlp.down.weight"), a.act, xs[step_idx + 1], h, f)
+            pending_res = a.mid
+        self._op(cmd, "rmsnorm_res", [pending_res, xs[-1], p["norm.weight"], self.hf], **norm_dims)
+        self._fwd(cmd, self._w("embed.weight"), self.hf, self.logits, v, h)
+        self._op(cmd, "softmax_ce", [self.logits, self.tgt, self.row_loss], M=m, V=v, ldl=v, valid_v=d.valid_vocab)
+
+    def _record_eval(self):
+        cmd = self.ctx.cmd().begin()
+        self._record_forward(cmd)
+        cmd.transfer_barrier(after=True)
+        return cmd.end()
+
     def _record(self):
         d, m, t = self.dims, self.m, self.seq
         h, f, v, nh = d.hidden, d.ffn, d.vocab_size, d.n_heads
@@ -375,58 +517,86 @@ class TrainStep:
         rope_dims = {"M": m, "T": t, "heads": nh + 1, "hd": hd, "ld": q}
         flat = {"n": m * h, "a": 1.0}
 
-        self._op(cmd, "embed_rows", [p["embed.weight"], self.tok, xs[0]], M=m, H=h, ldemb=h, ldx=h)
-        for i, a in enumerate(self.saved):
-            n = f"blocks.{i}."
-            self._op(cmd, "rmsnorm", [xs[i], p[n + "n1.weight"], a.h1], **norm_dims)
-            self._fwd(cmd, p[n + "attn.qkv.weight"], a.h1, a.qkv, q, h)
-            self._op(cmd, "rope", [a.qkv, self.cos, self.sin], **rope_dims)
-            if self.attn == "gemm":
-                self._attn_fwd_gemm(cmd, a)
-            else:
-                self._op(cmd, "attn_fwd", [a.qkv, a.y, a.lse], **attn_dims)
-            self._fwd(cmd, p[n + "attn.out.weight"], a.y, a.mid, h, h)
-            self._op(cmd, "axpy", [xs[i], a.mid], **flat)
-            self._op(cmd, "rmsnorm", [a.mid, p[n + "n2.weight"], a.h2], **norm_dims)
-            self._fwd(cmd, p[n + "mlp.gate_up.weight"], a.h2, a.gu, 2 * f, h)
-            self._op(cmd, "swiglu", [a.gu, a.act], M=m, F=f, lda=2 * f, ldo=f)
-            self._fwd(cmd, p[n + "mlp.down.weight"], a.act, xs[i + 1], h, f)
-            self._op(cmd, "axpy", [a.mid, xs[i + 1]], **flat)
-        self._op(cmd, "rmsnorm", [xs[-1], p["norm.weight"], self.hf], **norm_dims)
-        self._fwd(cmd, p["embed.weight"], self.hf, self.logits, v, h)
-        self._op(cmd, "softmax_ce", [self.logits, self.tgt, self.row_loss], M=m, V=v, ldl=v)
+        sched = _schedule(d)
+        self._record_forward(cmd)
 
         # The logits now hold dlogits. The head's dW starts the embedding gradient.
-        self._dw(cmd, self.logits, self.hf, g["embed.weight"], v, h)
-        self._dx(cmd, self.logits, p["embed.weight"], self.dh, v, h)
+        self._dw(cmd, self.logits, self.hf, g["embed.weight"], v, h, barrier=False)
+        self._dx(cmd, self.logits, self._w("embed.weight"), self.dh, v, h)
         self._op(cmd, "rmsnorm_bw_dx", [xs[-1], p["norm.weight"], self.dh, self.dres, self.rinv], **norm_dims)
         self._op(cmd, "rmsnorm_bw_dg", [xs[-1], self.dh, self.rinv, g["norm.weight"]], M=m, K=h)
-        for i in reversed(range(d.n_layers)):
-            a, n = self.saved[i], f"blocks.{i}."
+        p_end, core_end = d.n_prelude, d.n_layers - d.n_coda
+        bptt_start = self.bptt_start
+        seen_blocks: set[int] = set()
+        for step_idx, block_idx, loop_idx, is_core_start in reversed(sched):
+            if p_end <= block_idx < core_end and loop_idx < bptt_start:
+                continue
+            if bptt_start > 0 and block_idx < p_end and not d.loop_inject:
+                continue
+            a, n = self.saved[step_idx], f"blocks.{block_idx}."
+            acc = block_idx in seen_blocks
+            seen_blocks.add(block_idx)
+
+            def dw(dy, x, name, out_dim, in_dim):
+                self._dw(cmd, dy, x, g[name], out_dim, in_dim, barrier=False, accum=acc)
+
+            def dg(x, dh_buf, name):
+                if not acc:
+                    self._op(cmd, "rmsnorm_bw_dg", [x, dh_buf, self.rinv, g[name]], barrier=False, M=m, K=h)
+                else:
+                    self._op(cmd, "rmsnorm_bw_dg", [x, dh_buf, self.rinv, self.dg_tmp], barrier=True, M=m, K=h)
+                    self._op(cmd, "axpy", [self.dg_tmp, g[name]], barrier=False, n=h, a=1.0)
+
             # dres is the gradient of this block's output, dmid of the mid residual.
-            self._dw(cmd, self.dres, a.act, g[n + "mlp.down.weight"], h, f)
-            self._dx(cmd, self.dres, p[n + "mlp.down.weight"], self.dact, h, f)
+            dw(self.dres, a.act, n + "mlp.down.weight", h, f)
+            self._dx(cmd, self.dres, self._w(n + "mlp.down.weight"), self.dact, h, f)
             self._op(cmd, "swiglu_bw", [a.gu, self.dact, self.dgu], M=m, F=f, lda=2 * f, ldo=f)
-            self._dw(cmd, self.dgu, a.h2, g[n + "mlp.gate_up.weight"], 2 * f, h)
-            self._dx(cmd, self.dgu, p[n + "mlp.gate_up.weight"], self.dh, 2 * f, h)
+            dw(self.dgu, a.h2, n + "mlp.gate_up.weight", 2 * f, h)
+            self._dx(cmd, self.dgu, self._w(n + "mlp.gate_up.weight"), self.dh, 2 * f, h)
             self._op(cmd, "rmsnorm_bw_dx", [a.mid, p[n + "n2.weight"], self.dh, self.dmid, self.rinv], **norm_dims)
-            self._op(cmd, "rmsnorm_bw_dg", [a.mid, self.dh, self.rinv, g[n + "n2.weight"]], M=m, K=h)
+            dg(a.mid, self.dh, n + "n2.weight")
             self._op(cmd, "axpy", [self.dres, self.dmid], **flat)
 
-            self._dw(cmd, self.dmid, a.y, g[n + "attn.out.weight"], h, h)
-            self._dx(cmd, self.dmid, p[n + "attn.out.weight"], self.dh, h, h)
+            dw(self.dmid, a.y, n + "attn.out.weight", h, h)
+            self._dx(cmd, self.dmid, self._w(n + "attn.out.weight"), self.dh, h, h)
             if self.attn == "gemm":
                 self._attn_bw_gemm(cmd, a, self.dh, self.dqkv)
             else:
                 self._op(cmd, "attn_bw_row", [a.qkv, self.dh, a.lse, self.c, self.dqkv], **attn_dims)
                 self._op(cmd, "attn_bw_col", [a.qkv, self.dh, a.lse, self.c, self.dqkv], **attn_dims)
             self._op(cmd, "rope_inv", [self.dqkv, self.cos, self.sin], **rope_dims)
-            self._dw(cmd, self.dqkv, a.h1, g[n + "attn.qkv.weight"], q, h)
-            self._dx(cmd, self.dqkv, p[n + "attn.qkv.weight"], self.dh, q, h)
-            self._op(cmd, "rmsnorm_bw_dx", [xs[i], p[n + "n1.weight"], self.dh, self.dres, self.rinv], **norm_dims)
-            self._op(cmd, "rmsnorm_bw_dg", [xs[i], self.dh, self.rinv, g[n + "n1.weight"]], M=m, K=h)
+            dw(self.dqkv, a.h1, n + "attn.qkv.weight", q, h)
+            self._dx(cmd, self.dqkv, self._w(n + "attn.qkv.weight"), self.dh, q, h)
+            self._op(cmd, "rmsnorm_bw_dx", [xs[step_idx], p[n + "n1.weight"], self.dh, self.dres, self.rinv], **norm_dims)
+            dg(xs[step_idx], self.dh, n + "n1.weight")
             self._op(cmd, "axpy", [self.dmid, self.dres], **flat)
-        self._op(cmd, "embed_scatter", [self.dres, self.rows, self.ofs, g["embed.weight"]], V=v, K=h, ldx=h, lde=h)
+            if d.loop_norm and is_core_start and loop_idx > 0:
+                self._op(cmd, "rmsnorm_bw_dx",
+                         [self.loop_x[loop_idx], p["loop_norm.weight"], self.dres, self.dh, self.rinv], **norm_dims)
+                if loop_idx == d.n_loops - 1:
+                    self._op(cmd, "rmsnorm_bw_dg",
+                             [self.loop_x[loop_idx], self.dres, self.rinv, g["loop_norm.weight"]], M=m, K=h)
+                else:
+                    self._op(cmd, "rmsnorm_bw_dg",
+                             [self.loop_x[loop_idx], self.dres, self.rinv, self.dg_tmp], M=m, K=h)
+                    self._op(cmd, "axpy", [self.dg_tmp, g["loop_norm.weight"]], n=h, a=1.0)
+                self._op(cmd, "copy_cols", [self.dh, self.dres], M=m, K=h, lds=h, ldd=h)
+            if d.loop_inject and is_core_start:
+                if loop_idx > 0:
+                    if loop_idx == d.n_loops - 1:
+                        self._op(cmd, "copy_cols", [self.dres, self.de], M=m, K=h, lds=h, ldd=h)
+                    else:
+                        self._op(cmd, "axpy", [self.dres, self.de], **flat)
+                    if bptt_start > 0 and loop_idx == bptt_start:
+                        self._op(cmd, "copy_cols", [self.de, self.dres], M=m, K=h, lds=h, ldd=h)
+                elif d.n_loops > 1:
+                    self._op(cmd, "axpy", [self.de, self.dres], **flat)
+        if self.zeros_h is not None:
+            self._op(cmd, "copy_cols", [self.zeros_h, g["loop_norm.weight"]], barrier=False, M=1, K=h, lds=h, ldd=h)
+        if bptt_start == 0 or d.loop_inject:
+            self._op(cmd, "embed_scatter", [self.dres, self.rows, self.ofs, g["embed.weight"]],
+                     barrier=False, V=v, K=h, ldx=h, lde=h)
+        cmd.transfer_barrier(after=True)
         return cmd.end()
 
     def set_params(self, params: dict[str, np.ndarray]) -> None:
@@ -442,21 +612,59 @@ class TrainStep:
     def get_params(self) -> dict[str, np.ndarray]:
         return {n: self.params[n].read(np.float32, math.prod(s)).reshape(s) for n, s in self.shapes.items()}
 
-    def loss(self, tokens: np.ndarray) -> float:
-        """tokens is int [batch, seq + 1]: the inputs are tokens[:, :-1] and the targets tokens[:, 1:]."""
+    def _prepare_inputs(self, tokens: np.ndarray, targets: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
         tokens = np.asarray(tokens)
-        if tokens.shape != (self.batch, self.seq + 1) or tokens.dtype.kind not in "iu":
-            raise ValueError(f"tokens must be an int array of shape {(self.batch, self.seq + 1)}, "
-                             f"got {tokens.dtype} {tokens.shape}")
         v = self.dims.vocab_size
-        # The shaders do not check ids.
+        if targets is None:
+            if tokens.shape != (self.batch, self.seq + 1) or tokens.dtype.kind not in "iu":
+                raise ValueError(f"tokens must be an int array of shape {(self.batch, self.seq + 1)}, "
+                                 f"got {tokens.dtype} {tokens.shape}")
+            if tokens.min() < 0 or tokens.max() >= v:
+                raise ValueError(f"token ids must be in 0..{v - 1}")
+            return tokens[:, :-1].reshape(-1).astype(np.int32), tokens[:, 1:].reshape(-1).astype(np.int32)
+        targets = np.asarray(targets)
+        if tokens.shape != (self.batch, self.seq) or tokens.dtype.kind not in "iu":
+            raise ValueError(f"tokens must be an int array of shape {(self.batch, self.seq)}, "
+                             f"got {tokens.dtype} {tokens.shape}")
+        if targets.shape != (self.batch, self.seq) or targets.dtype.kind not in "iu":
+            raise ValueError(f"targets must be an int array of shape {(self.batch, self.seq)}, "
+                             f"got {targets.dtype} {targets.shape}")
         if tokens.min() < 0 or tokens.max() >= v:
             raise ValueError(f"token ids must be in 0..{v - 1}")
-        inp, tgt = tokens[:, :-1].reshape(-1).astype(np.int32), tokens[:, 1:].reshape(-1).astype(np.int32)
+        if targets.max() >= v:
+            raise ValueError(f"target ids must be < {v}")
+        return tokens.reshape(-1).astype(np.int32), targets.reshape(-1).astype(np.int32)
+
+    def loss(self, tokens: np.ndarray, targets: np.ndarray | None = None, *, return_sum: bool = False) -> float:
+        """Run forward + backward.
+
+        When ``targets`` is None, ``tokens`` is int [batch, seq + 1] (inputs ``[:, :-1]``, targets ``[:, 1:]``).
+        When ``targets`` is given, ``tokens`` and ``targets`` are int [batch, seq]; negative target entries
+        are ignored (zero loss and zero gradient).
+        """
+        inp, tgt = self._prepare_inputs(tokens, targets)
+        v = self.dims.vocab_size
         ofs = np.concatenate([[0], np.cumsum(np.bincount(inp, minlength=v))])
         self.tok.write(inp)
         self.tgt.write(tgt)
         self.rows.write(np.argsort(inp, kind="stable").astype(np.int32))
         self.ofs.write(ofs.astype(np.int32))
         self.cmd.submit()
-        return float(self.row_loss.read(np.float32, self.m).astype(np.float64).mean())
+        losses = self.row_loss.read(np.float32, self.m).astype(np.float64)
+        return float(losses.sum() if return_sum else losses.mean())
+
+    def eval_loss(self, tokens: np.ndarray, targets: np.ndarray | None = None, *,
+                  return_sum: bool = False) -> float | tuple[float, int]:
+        """Run forward + cross-entropy only (no backward pass, no gradient writes).
+
+        Matches ``loss()`` input semantics. Returns ``(sum_nll, count)`` when ``return_sum=True``,
+        else the mean loss over non-ignored (``tgt >= 0``) positions.
+        """
+        inp, tgt = self._prepare_inputs(tokens, targets)
+        self.tok.write(inp)
+        self.tgt.write(tgt)
+        self.eval_cmd.submit()
+        losses = self.row_loss.read(np.float32, self.m).astype(np.float64)
+        total = float(losses.sum())
+        count = int((tgt >= 0).sum())
+        return (total, count) if return_sum else total / max(1, count)

@@ -99,6 +99,14 @@ def rmsnorm_case(rng, m, k):
     return {"M": m, "K": k, "eps": EPS}, [inp(x), inp(g), out(want, (m + 2, k))]
 
 
+def rmsnorm_res_case(rng, m, k):
+    x, res = f32(rng.standard_normal((m, k))), f32(rng.standard_normal((m, k)))
+    g = f32(1 + 0.3 * rng.standard_normal(k))
+    want_res = x.astype(np.float64) + res.astype(np.float64)
+    want_out = ref.rmsnorm(want_res, g.astype(np.float64), EPS)
+    return {"M": m, "K": k, "eps": EPS}, [inp(x), out(want_res, (m + 2, k), start=res), inp(g), out(want_out, (m + 2, k))]
+
+
 def rmsnorm_bw_dx_case(rng, m, k):
     x, dy = f32(rng.standard_normal((m, k))), f32(rng.standard_normal((m, k)))
     g = f32(1 + 0.3 * rng.standard_normal(k))
@@ -256,6 +264,9 @@ CASES = [
     ("rmsnorm", rmsnorm_case, {
         "aligned": dict(m=8, k=256), "partial": dict(m=5, k=300), "one_row": dict(m=1, k=36),
         "large": dict(m=300, k=1028)}),
+    ("rmsnorm_res", rmsnorm_res_case, {
+        "aligned": dict(m=8, k=256), "partial": dict(m=5, k=300), "one_row": dict(m=1, k=36),
+        "large": dict(m=300, k=1028)}),
     ("rmsnorm_bw_dx", rmsnorm_bw_dx_case, {
         "aligned": dict(m=8, k=256), "partial": dict(m=5, k=300), "one_row": dict(m=1, k=36),
         "large": dict(m=300, k=1028)}),
@@ -373,6 +384,7 @@ def test_gemm_attention_decomposition_matches_fused_reference():
 BAD_REQUESTS = [
     ("gelu", {}, "unknown op 'gelu'"),
     ("rmsnorm", {"M": 4, "K": 6, "eps": EPS}, "rmsnorm: K=6"),
+    ("rmsnorm_res", {"M": 4, "K": 6, "eps": EPS}, "rmsnorm_res: K=6"),
     ("rmsnorm_bw_dx", {"M": 4, "K": 7, "eps": EPS}, "rmsnorm_bw_dx: K=7"),
     ("rope", {"M": 4, "T": 4, "heads": 2, "hd": 5, "ld": 40}, "rope: hd=5"),
     ("rope", {"M": 4, "T": 4, "heads": 2, "hd": 8, "ld": 15}, "rope: ld=15"),
@@ -423,3 +435,137 @@ def test_sc2_c1_2_padding_stays_unwritten(ctx, rng, op, build, args):
         if s.want is not None:
             outside[s.region] = False
         np.testing.assert_array_equal(g[outside], s.init[outside], err_msg=f"{op} buffer {i}")
+
+
+@pytest.mark.parametrize("n", [1, 255, 256, 1029])
+def test_f32_to_f16_matches_numpy(ctx, rng, n):
+    assert ctx.info["has_fp16"]
+    x = f32(rng.standard_normal(n))
+    pad = 7
+    sent16 = np.float16(-7.5)
+    init_y = np.full(n + pad, sent16, dtype=np.float16)
+    with ctx.scope():
+        bx = ctx.upload(x)
+        by = ctx.upload(init_y)
+        cmd = ctx.cmd().begin()
+        trainops.record(cmd, "f32_to_f16", [bx, by], {"n": n})
+        cmd.end().submit()
+        got = by.read(np.float16, n + pad)
+    want = x.astype(np.float16)
+    ulp_diff = np.abs(got[:n].view(np.int16).astype(np.int32) - want.view(np.int16).astype(np.int32))
+    assert int(ulp_diff.max()) <= 1
+    np.testing.assert_array_equal(got[n:], init_y[n:])
+
+
+def test_fp16_gemm_variants_match_fp32(ctx, rng):
+    from little_vk.host import push
+    from little_vk.kernels import ceil_div, tile_name
+
+    assert ctx.info["has_fp16"]
+    m, n, k = 64, 96, 80
+    tile = (64, 64, 8)
+    bm, bn, _ = tile
+    tname = tile_name(tile)
+    x = f32(rng.standard_normal((m, k)))
+    w = f32(rng.standard_normal((n, k)))
+    dy = f32(rng.standard_normal((m, n)))
+
+    with ctx.scope():
+        bx, bw, bdy = ctx.upload(x), ctx.upload(w), ctx.upload(dy)
+        bx16 = ctx.buffer(2 * x.size)
+        bw16 = ctx.buffer(2 * w.size)
+        bdy16 = ctx.buffer(2 * dy.size)
+        dummy = ctx.buffer(256)
+        y32, y16 = ctx.buffer(4 * m * n), ctx.buffer(4 * m * n)
+        dx32, dx16 = ctx.buffer(4 * m * k), ctx.buffer(4 * m * k)
+        dw32, dw16 = ctx.buffer(4 * n * k), ctx.buffer(4 * n * k)
+
+        cmd = ctx.cmd().begin()
+        trainops.record(cmd, "f32_to_f16", [bx, bx16], {"n": x.size})
+        trainops.record(cmd, "f32_to_f16", [bw, bw16], {"n": w.size})
+        trainops.record(cmd, "f32_to_f16", [bdy, bdy16], {"n": dy.size})
+        cmd.barrier()
+
+        pc_fwd = push("IIIIIIII", n, m, k // 16, k // 4, k // 4, n, 0, 0)
+        g_fwd = (ceil_div(n, bn), ceil_div(m, bm))
+        cmd.dispatch(ctx.pipe(f"gemm_f32_{tname}"), [bw, bx, y32, dummy, dummy, dummy], pc_fwd, g_fwd)
+        cmd.dispatch(ctx.pipe(f"gemm_fp_f16_{tname}"), [bw16, bx16, y16, dummy, dummy, dummy], pc_fwd, g_fwd)
+
+        pc_dx = push("IIIIIIII", m, k, n, ceil_div(n, 16), n // 4, k // 4, k, 0)
+        g_dx = (ceil_div(k, bn), ceil_div(m, bm))
+        cmd.dispatch(ctx.pipe(f"gemm_bw_dx_{tname}"), [bdy, bw, dx32], pc_dx, g_dx)
+        cmd.dispatch(ctx.pipe(f"gemm_bw_dx_f16_{tname}"), [bdy16, bw16, dx16], pc_dx, g_dx)
+
+        pc_dw = push("IIIIIIII", n, k, m, ceil_div(m, 16), n // 4, k // 4, k, 0)
+        g_dw = (ceil_div(k, bn), ceil_div(n, bm))
+        cmd.dispatch(ctx.pipe(f"gemm_bw_dw_{tname}"), [bdy, bx, dw32], pc_dw, g_dw)
+        cmd.dispatch(ctx.pipe(f"gemm_bw_dw_f16_{tname}"), [bdy16, bx16, dw16], pc_dw, g_dw)
+        cmd.end().submit()
+
+        got_y32 = y32.read(np.float32, m * n).reshape(m, n)
+        got_y16 = y16.read(np.float32, m * n).reshape(m, n)
+        got_dx32 = dx32.read(np.float32, m * k).reshape(m, k)
+        got_dx16 = dx16.read(np.float32, m * k).reshape(m, k)
+        got_dw32 = dw32.read(np.float32, n * k).reshape(n, k)
+        got_dw16 = dw16.read(np.float32, n * k).reshape(n, k)
+
+    assert rel_err(got_y16, got_y32) <= 2e-3
+    assert rel_err(got_dx16, got_dx32) <= 2e-3
+    assert rel_err(got_dw16, got_dw32) <= 2e-3
+
+
+def test_pkf16_gemm_variants_match_fp32(ctx, rng):
+    """DeepGEMM-style packed f16vec2 GEMM reads FP32 buffers directly and matches FP32 across kloop > 1."""
+    from little_vk.host import push
+    from little_vk.kernels import ceil_div, tile_name
+
+    assert ctx.info["has_fp16"]
+    m, n, k = 70, 96, 80
+    tile = (64, 64, 8)
+    bm, bn, _ = tile
+    tname = tile_name(tile)
+    x = f32(rng.standard_normal((m, k)))
+    w = f32(rng.standard_normal((n, k)))
+    dy = f32(rng.standard_normal((m, n)))
+    init_dw = f32(rng.standard_normal((n, k)))
+
+    with ctx.scope():
+        bx, bw, bdy = ctx.upload(x), ctx.upload(w), ctx.upload(dy)
+        dummy = ctx.buffer(256)
+        y32, ypk = ctx.buffer(4 * m * n), ctx.buffer(4 * m * n)
+        dx32, dxpk = ctx.buffer(4 * m * k), ctx.buffer(4 * m * k)
+        dw32, dwpk = ctx.buffer(4 * n * k), ctx.buffer(4 * n * k)
+        dwa32, dwapk = ctx.upload(init_dw), ctx.upload(init_dw)
+
+        cmd = ctx.cmd().begin()
+        pc_fwd = push("IIIIIIII", n, m, k // 16, k // 4, k // 4, n, 0, 0)
+        g_fwd = (ceil_div(n, bn), ceil_div(m, bm))
+        cmd.dispatch(ctx.pipe(f"gemm_f32_{tname}"), [bw, bx, y32, dummy, dummy, dummy], pc_fwd, g_fwd)
+        cmd.dispatch(ctx.pipe(f"gemm_fp_pkf16_{tname}"), [bw, bx, ypk, dummy, dummy, dummy], pc_fwd, g_fwd)
+
+        pc_dx = push("IIIIIIII", m, k, n, ceil_div(n, 16), n // 4, k // 4, k, 0)
+        g_dx = (ceil_div(k, bn), ceil_div(m, bm))
+        cmd.dispatch(ctx.pipe(f"gemm_bw_dx_{tname}"), [bdy, bw, dx32], pc_dx, g_dx)
+        cmd.dispatch(ctx.pipe(f"gemm_bw_dx_pkf16_{tname}"), [bdy, bw, dxpk], pc_dx, g_dx)
+
+        pc_dw = push("IIIIIIII", n, k, m, ceil_div(m, 16), n // 4, k // 4, k, 0)
+        g_dw = (ceil_div(k, bn), ceil_div(n, bm))
+        cmd.dispatch(ctx.pipe(f"gemm_bw_dw_{tname}"), [bdy, bx, dw32], pc_dw, g_dw)
+        cmd.dispatch(ctx.pipe(f"gemm_bw_dw_pkf16_{tname}"), [bdy, bx, dwpk], pc_dw, g_dw)
+        cmd.dispatch(ctx.pipe(f"gemm_bw_dw_accum_{tname}"), [bdy, bx, dwa32], pc_dw, g_dw)
+        cmd.dispatch(ctx.pipe(f"gemm_bw_dw_accum_pkf16_{tname}"), [bdy, bx, dwapk], pc_dw, g_dw)
+        cmd.end().submit()
+
+        got_y32 = y32.read(np.float32, m * n).reshape(m, n)
+        got_ypk = ypk.read(np.float32, m * n).reshape(m, n)
+        got_dx32 = dx32.read(np.float32, m * k).reshape(m, k)
+        got_dxpk = dxpk.read(np.float32, m * k).reshape(m, k)
+        got_dw32 = dw32.read(np.float32, n * k).reshape(n, k)
+        got_dwpk = dwpk.read(np.float32, n * k).reshape(n, k)
+        got_dwa32 = dwa32.read(np.float32, n * k).reshape(n, k)
+        got_dwapk = dwapk.read(np.float32, n * k).reshape(n, k)
+
+    assert rel_err(got_ypk, got_y32) <= 2e-3
+    assert rel_err(got_dxpk, got_dx32) <= 2e-3
+    assert rel_err(got_dwpk, got_dw32) <= 2e-3
+    assert rel_err(got_dwapk, got_dwa32) <= 2e-3

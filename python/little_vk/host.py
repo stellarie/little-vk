@@ -34,7 +34,14 @@ ATTN_MAX_KV = 512
 
 # Shaders whose shared arrays assume 32 or more lanes per subgroup. The
 # argmax reduction holds one slot per subgroup of its 1024 invocations (32 slots).
-MIN_SUBGROUP = {"attn_decode": 32, "argmax": 32}
+MIN_SUBGROUP = {
+    "attn_decode": 32,
+    "argmax": 32,
+    "rmsnorm_q": 32,
+    "quant_rows": 32,
+    "quant_rows_t2": 32,
+    "gemv_q": 32,
+}
 
 
 def check_kv_len(length: int) -> int:
@@ -110,6 +117,9 @@ def _load():
     sig("vkh_cmd_dispatch_n", i32, vp, vp, vp, vp, vp, u32, u32, u32, i32, i32)
     sig("vkh_cmd_barrier", i32, vp)
     sig("vkh_cmd_copy_to_host", i32, vp, vp, u64, vp, u64, u64)
+    sig("vkh_cmd_copy_buf", i32, vp, vp, u64, vp, u64, u64)
+    sig("vkh_cmd_fill_buf", i32, vp, vp, u64, u64, u32)
+    sig("vkh_cmd_transfer_barrier", i32, vp, i32)
     sig("vkh_cmd_end", i32, vp)
     sig("vkh_cmd_dispatch_count", i32, vp)
     sig("vkh_cmd_submit", i32, vp, vp, i32)
@@ -254,6 +264,22 @@ class Cmd:
             raise _err(self.ctx.lib, "copy_to_host")
         return self
 
+    def copy_buf(self, src: Buf, dst: Buf, nbytes: int, src_off: int = 0, dst_off: int = 0) -> "Cmd":
+        if self.ctx.lib.vkh_cmd_copy_buf(self.ptr, src.ptr, src_off, dst.ptr, dst_off, nbytes):
+            raise _err(self.ctx.lib, "copy_buf")
+        return self
+
+    def fill_buf(self, dst: Buf, value: int = 0, nbytes: int | None = None, offset: int = 0) -> "Cmd":
+        size = (dst.nbytes - offset) & ~3 if nbytes is None else nbytes
+        if self.ctx.lib.vkh_cmd_fill_buf(self.ptr, dst.ptr, offset, size, value):
+            raise _err(self.ctx.lib, "fill_buf")
+        return self
+
+    def transfer_barrier(self, after: bool = False) -> "Cmd":
+        if self.ctx.lib.vkh_cmd_transfer_barrier(self.ptr, 1 if after else 0):
+            raise _err(self.ctx.lib, "transfer_barrier")
+        return self
+
     def end(self) -> "Cmd":
         if self.ctx.lib.vkh_cmd_end(self.ptr):
             raise _err(self.ctx.lib, "cmd_end")
@@ -315,7 +341,12 @@ class Ctx:
             if subgroup and subgroup < floor:
                 raise VkError(f"{name} needs subgroup size >= {floor}, got {subgroup}")
             # Never keep the driver default: it may be smaller than the shader assumes.
-            subgroup = subgroup or max(floor, self.info["min_subgroup_size"])
+            if self.info["min_subgroup_size"] and self.info["max_subgroup_size"]:
+                subgroup = subgroup or max(floor, self.info["min_subgroup_size"])
+            elif self.info["subgroup_size"] < floor:
+                raise VkError(
+                    f"{name} needs subgroup size >= {floor}, device subgroup_size is {self.info['subgroup_size']}"
+                )
         key = (name, subgroup)
         if key not in self._pipes:
             self._pipes[key] = Pipe(self, name, subgroup)
@@ -344,7 +375,8 @@ class Ctx:
             del self._owned[n0:]
 
     def wait_idle(self) -> None:
-        self.lib.vkh_wait_idle(self.ptr)
+        if self.lib.vkh_wait_idle(self.ptr):
+            raise _err(self.lib, "wait_idle")
 
     def bench_submit(self, cmd: Cmd, iters: int, mode: int, readback: Buf | None = None,
                      readback_bytes: int = 0, per_iter: bool = False):

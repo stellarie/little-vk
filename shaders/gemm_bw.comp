@@ -26,9 +26,15 @@
 
 layout(local_size_x = NT) in;
 
+#ifdef FP16_IN
+layout(std430, binding = 0) readonly buffer DY { f16vec4 dy[]; };
+// BW_DX: W[N,K]. BW_DW: X[M,K].
+layout(std430, binding = 1) readonly buffer B { f16vec4 b[]; };
+#else
 layout(std430, binding = 0) readonly buffer DY { vec4 dy[]; };
 // BW_DX: W[N,K]. BW_DW: X[M,K].
 layout(std430, binding = 1) readonly buffer B { vec4 b[]; };
+#endif
 layout(std430, binding = 2) buffer O { float o[]; };
 
 layout(push_constant) uniform P {
@@ -42,8 +48,15 @@ layout(push_constant) uniform P {
     uint pad;
 } pc;
 
-shared vec4 As[BK][BM / 4];
-shared vec4 Bs[BK][BN / 4];
+#if defined(FP16_IN) || defined(PK_F16)
+shared f16vec4 As[BK][BM / 4 + 1];
+shared f16vec4 Bs[BK][BN / 4 + 1];
+#define IN_VEC4 f16vec4
+#else
+shared vec4 As[BK][BM / 4 + 1];
+shared vec4 Bs[BK][BN / 4 + 1];
+#define IN_VEC4 vec4
+#endif
 
 void main()
 {
@@ -65,10 +78,10 @@ void main()
             uint m = i / uint(BK / 4);
             uint rq = i % uint(BK / 4);
             uint r = r0 + rq * 4u;
-            vec4 v = vec4(0.0);
+            IN_VEC4 v = IN_VEC4(0.0);
             if (m < nrows && r < pc.L) {
-                v = dy[(row0 + m) * pc.lda4 + (r >> 2)];
-                v = mix(vec4(0.0), v, lessThan(uvec4(r) + uvec4(0u, 1u, 2u, 3u), uvec4(pc.L)));
+                v = IN_VEC4(dy[(row0 + m) * pc.lda4 + (r >> 2)]);
+                v = IN_VEC4(mix(vec4(0.0), vec4(v), lessThan(uvec4(r) + uvec4(0u, 1u, 2u, 3u), uvec4(pc.L))));
             }
             As[rq * 4u + 0u][m >> 2][m & 3u] = v.x;
             As[rq * 4u + 1u][m >> 2][m & 3u] = v.y;
@@ -82,8 +95,8 @@ void main()
             uint q = i % uint(BM / 4);
             uint m = r0 + rr;
             uint n4 = row0 / 4u + q;
-            vec4 v = vec4(0.0);
-            if (m < pc.L && n4 < pc.lda4) v = dy[m * pc.lda4 + n4];
+            IN_VEC4 v = IN_VEC4(0.0);
+            if (m < pc.L && n4 < pc.lda4) v = IN_VEC4(dy[m * pc.lda4 + n4]);
             As[rr][q] = v;
         }
 #endif
@@ -93,21 +106,48 @@ void main()
             uint q = i % uint(BN / 4);
             uint r = r0 + rr;
             uint c4 = c0 / 4u + q;
-            vec4 v = vec4(0.0);
-            if (r < pc.L && c4 < pc.ldb4) v = b[r * pc.ldb4 + c4];
+            IN_VEC4 v = IN_VEC4(0.0);
+            if (r < pc.L && c4 < pc.ldb4) v = IN_VEC4(b[r * pc.ldb4 + c4]);
             Bs[rr][q] = v;
         }
         barrier();
+#ifdef PK_F16
+        f16vec2 tacc[TM][2];
+        [[unroll]] for (int i = 0; i < TM; i++) {
+            tacc[i][0] = f16vec2(float16_t(0.0));
+            tacc[i][1] = f16vec2(float16_t(0.0));
+        }
         [[unroll]] for (uint kk = 0u; kk < uint(BK); kk++) {
-            vec4 bv = Bs[kk][tx];
+            f16vec4 bv = Bs[kk][tx];
+            f16vec2 bv0 = bv.xy;
+            f16vec2 bv1 = bv.zw;
             [[unroll]] for (int q = 0; q < TM4; q++) {
-                vec4 av = As[kk][ty * uint(TM4) + uint(q)];
+                f16vec4 av = As[kk][ty * uint(TM4) + uint(q)];
+                tacc[q * 4 + 0][0] = fma(f16vec2(av.x), bv0, tacc[q * 4 + 0][0]);
+                tacc[q * 4 + 0][1] = fma(f16vec2(av.x), bv1, tacc[q * 4 + 0][1]);
+                tacc[q * 4 + 1][0] = fma(f16vec2(av.y), bv0, tacc[q * 4 + 1][0]);
+                tacc[q * 4 + 1][1] = fma(f16vec2(av.y), bv1, tacc[q * 4 + 1][1]);
+                tacc[q * 4 + 2][0] = fma(f16vec2(av.z), bv0, tacc[q * 4 + 2][0]);
+                tacc[q * 4 + 2][1] = fma(f16vec2(av.z), bv1, tacc[q * 4 + 2][1]);
+                tacc[q * 4 + 3][0] = fma(f16vec2(av.w), bv0, tacc[q * 4 + 3][0]);
+                tacc[q * 4 + 3][1] = fma(f16vec2(av.w), bv1, tacc[q * 4 + 3][1]);
+            }
+        }
+        [[unroll]] for (int i = 0; i < TM; i++) {
+            acc[i][0] += vec4(vec2(tacc[i][0]), vec2(tacc[i][1]));
+        }
+#else
+        [[unroll]] for (uint kk = 0u; kk < uint(BK); kk++) {
+            vec4 bv = vec4(Bs[kk][tx]);
+            [[unroll]] for (int q = 0; q < TM4; q++) {
+                vec4 av = vec4(As[kk][ty * uint(TM4) + uint(q)]);
                 acc[q * 4 + 0][0] += av.x * bv;
                 acc[q * 4 + 1][0] += av.y * bv;
                 acc[q * 4 + 2][0] += av.z * bv;
                 acc[q * 4 + 3][0] += av.w * bv;
             }
         }
+#endif
         barrier();
     }
 
@@ -117,7 +157,13 @@ void main()
             uint row = row0 + lr;
             [[unroll]] for (int j = 0; j < TN; j++) {
                 uint col = c0 + tx * uint(TN) + uint(j);
-                if (col < pc.C) o[row * pc.ldo + col] = acc[i][0][j];
+                if (col < pc.C) {
+#ifdef ACCUM
+                    o[row * pc.ldo + col] += acc[i][0][j];
+#else
+                    o[row * pc.ldo + col] = acc[i][0][j];
+#endif
+                }
             }
         }
     }

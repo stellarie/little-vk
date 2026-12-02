@@ -163,7 +163,9 @@ def _swiglu_bw(d):
 def _softmax_ce(d):
     m, v = d.fit("M", d.pos("M")), d.pos("V")
     d.at_least("ldl", v)
-    return push("IIf", v, d["ldl"], 1.0 / m), (m,)
+    valid_v = int(d.get("valid_v", 0))
+    scale = float(d.get("scale", 1.0 / m))
+    return push("IIfI", v, d["ldl"], scale, valid_v), (m,)
 
 
 def _axpy(d):
@@ -191,9 +193,15 @@ def _adamw(d):
     return pc, (d.fit("n", ceil_div(n, 256)),)
 
 
+def _f32_to_f16(d):
+    n = d.pos("n")
+    return push("I", n), (min(ceil_div(n, 256), 65535),)
+
+
 OPS = {
     "embed_rows": Op("embed_rows", 3, _embed_rows),
     "rmsnorm": Op("rmsnorm", 3, _rmsnorm, alias=3),
+    "rmsnorm_res": Op("rmsnorm_res", 4, _rmsnorm),
     "rope": Op("rope", 3, _rope),
     "attn_fwd": Op("attn_fwd", 3, _attn_by_head),
     "attn_softmax": Op("attn_softmax", 1, _attn_rows),
@@ -211,6 +219,7 @@ OPS = {
     "axpy": Op("axpy", 2, _axpy),
     "sumsq": Op("sumsq", 2, _sumsq),
     "adamw": Op("adamw", 4, _adamw),
+    "f32_to_f16": Op("f32_to_f16", 2, _f32_to_f16),
 }
 
 

@@ -48,14 +48,28 @@ for fmt in ("f32", "f16"):
     wd = "WF16=1" if fmt == "f16" else ""
     for bm, bn, tm in TILES:
         add(f"gemm_{fmt}_b{bm}x{bn}_t{tm}", "gemm_fp.comp", 6, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}", wd)
+for bm, bn, tm in TILES:
+    add(f"gemm_fp_f16_b{bm}x{bn}_t{tm}", "gemm_fp.comp", 6, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}", "FP16_IN=1")
+    add(f"gemm_fp_pkf16_b{bm}x{bn}_t{tm}", "gemm_fp.comp", 6, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}", "PK_F16=1")
 for fmt, src, nb in (("q8", "gemm_q8.comp", 8), ("t2", "gemm_t2.comp", 9)):
     for bm, bn, tm in TILES:
         add(f"gemm_{fmt}_b{bm}x{bn}_t{tm}", src, nb, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}")
-# Linear backward, f32: dX = dY W and dW = dY^T X.
+# Linear backward, f32, fp16, and packed-f16 inputs: dX = dY W and dW = dY^T X.
 for mode in ("dx", "dw"):
     for bm, bn, tm in TILES:
         add(f"gemm_bw_{mode}_b{bm}x{bn}_t{tm}", "gemm_bw.comp", 3, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}",
             f"BW_{mode.upper()}=1")
+        add(f"gemm_bw_{mode}_f16_b{bm}x{bn}_t{tm}", "gemm_bw.comp", 3, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}",
+            f"BW_{mode.upper()}=1", "FP16_IN=1")
+        add(f"gemm_bw_{mode}_pkf16_b{bm}x{bn}_t{tm}", "gemm_bw.comp", 3, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}",
+            f"BW_{mode.upper()}=1", "PK_F16=1")
+for bm, bn, tm in TILES:
+    add(f"gemm_bw_dw_accum_b{bm}x{bn}_t{tm}", "gemm_bw.comp", 3, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}",
+        "BW_DW=1", "ACCUM=1")
+    add(f"gemm_bw_dw_accum_f16_b{bm}x{bn}_t{tm}", "gemm_bw.comp", 3, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}",
+        "BW_DW=1", "ACCUM=1", "FP16_IN=1")
+    add(f"gemm_bw_dw_accum_pkf16_b{bm}x{bn}_t{tm}", "gemm_bw.comp", 3, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}",
+        "BW_DW=1", "ACCUM=1", "PK_F16=1")
 
 # Segmented (grouped) GEMM for MoE. g1: gather + up/gate GEMM. g2: swiglu input + down GEMM + gate weight.
 MOE_TILES = [(16, 64, 4), (32, 64, 4), (64, 64, 4), (64, 64, 8)]
@@ -99,6 +113,7 @@ add("moe_combine_shared", "moe_combine.comp", 4, 20, "HAS_SHARED=1")
 add("act_swiglu", "act_swiglu.comp", 2, 20)
 add("rmsnorm", "rmsnorm.comp", 6, 16)
 add("rmsnorm_q", "rmsnorm.comp", 6, 16, "QUANT=1")
+add("rmsnorm_res", "rmsnorm.comp", 4, 16, "RES_ADD=1")
 add("attn_decode", "attn_decode.comp", 4, 16)
 add("embed_gather", "embed_gather.comp", 3, 8)
 add("argmax", "argmax.comp", 2, 4)
@@ -118,9 +133,10 @@ add("attn_softmax", "attn_rows.comp", 1, 24, "SOFTMAX=1")
 add("attn_softmax_bw", "attn_rows.comp", 2, 24, "SOFTMAX_BW=1")
 add("copy_cols", "attn_rows.comp", 2, 12, "COPY=1")
 add("act_swiglu_bw", "act_swiglu_bw.comp", 3, 12)
-add("softmax_ce", "softmax_ce.comp", 3, 12)
+add("softmax_ce", "softmax_ce.comp", 3, 16)
 add("sumsq", "sumsq.comp", 2, 4)
 add("adamw", "adamw.comp", 4, 40)
+add("f32_to_f16", "f32_to_f16.comp", 2, 4)
 
 out = Path(__file__).with_name("variants.txt")
 out.write_text("\n".join(lines) + "\n")

@@ -49,7 +49,7 @@ layout(push_constant) uniform P {
 } pc;
 #endif
 
-shared float red[2][NR * MT];
+shared float red[64][NR * MT];
 
 void main()
 {

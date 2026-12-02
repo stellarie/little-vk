@@ -31,6 +31,8 @@ def param_shapes(dims):
         shapes |= {n + "n1.weight": (h,), n + "attn.qkv.weight": (h + 2 * hd, h), n + "attn.out.weight": (h, h),
                    n + "n2.weight": (h,), n + "mlp.gate_up.weight": (2 * dims.ffn, h),
                    n + "mlp.down.weight": (h, dims.ffn)}
+    if dims.loop_norm:
+        shapes["loop_norm.weight"] = (h,)
     return shapes | {"norm.weight": (h,)}
 
 
@@ -38,7 +40,7 @@ def make_params(rng, shapes):
     """Matrices scaled by 1/sqrt(fan_in) keep every activation near unit size."""
     out = {}
     for name, shape in shapes.items():
-        if name.endswith("n1.weight") or name.endswith("n2.weight") or name == "norm.weight":
+        if name.endswith("n1.weight") or name.endswith("n2.weight") or name in ("norm.weight", "loop_norm.weight"):
             out[name] = 1.0 + 0.2 * rng.standard_normal(shape)
         elif name == "embed.weight":
             out[name] = 0.1 * rng.standard_normal(shape)
@@ -194,6 +196,7 @@ BAD_DIMS = {
     "odd_head_dim": (replace(SMALL, hidden=48, n_heads=16), 2, 24, "head_dim"),
     "wide_head_dim": (replace(SMALL, hidden=512, n_heads=2), 2, 24, "head_dim"),
     "no_layers": (replace(SMALL, n_layers=0), 2, 24, "n_layers"),
+    "negative_loop_bptt": (replace(SMALL, loop_bptt=-1), 2, 24, "loop_bptt"),
     "seq_past_ctx": (SMALL, 2, SMALL.ctx + 1, "seq"),
     "no_batch": (SMALL, 0, 24, "batch"),
     "no_seq": (SMALL, 2, 0, "seq"),
@@ -260,3 +263,99 @@ def test_params_round_trip_and_reject_bad_input(ctx, rng):
             step.loss(np.full((2, 9), SMALL.vocab_size, np.int32))
         with pytest.raises(ValueError, match="tokens"):
             step.loss(np.zeros((2, 8), np.int32))
+
+
+@pytest.mark.parametrize("loop_inject", [False, True])
+@pytest.mark.parametrize("fp16", [False, True])
+def test_looped_accum_and_bptt(ctx, rng, loop_inject, fp16):
+    """Looped core uses gemm_bw_dw_accum, and loop_bptt truncates BPTT + reuses scratch Saved."""
+    base = Dims(vocab_size=128, hidden=64, n_layers=4, n_heads=4, ffn=128, ctx=32, rope_theta=10000.0, eps=1e-6,
+                n_loops=3, n_prelude=1, n_coda=1, loop_inject=loop_inject, fp16=fp16)
+    params = make_params(rng, param_shapes(base))
+    tokens = make_tokens(rng, base, 2, 8)
+    with ctx.scope():
+        full = TrainStep(ctx, base, 2, 8)
+        assert not hasattr(full, "dw_tmp")
+        full.set_params(params)
+        loss_full = full.loss(tokens)
+        grads_full = {n: full.grads[n].read(np.float32, int(np.prod(s))).reshape(s) for n, s in full.shapes.items()}
+
+        # loop_bptt >= n_loops behaves identically to loop_bptt == 0.
+        same = TrainStep(ctx, replace(base, loop_bptt=base.n_loops), 2, 8)
+        same.set_params(params)
+        loss_same = same.loss(tokens)
+        assert loss_same == pytest.approx(loss_full, rel=1e-6, abs=1e-6)
+        for n, s in same.shapes.items():
+            g = same.grads[n].read(np.float32, int(np.prod(s))).reshape(s)
+            assert np.allclose(g, grads_full[n], rtol=1e-5, atol=1e-5), n
+
+        # loop_bptt = 1: bptt_start = 2; loops 0 and 1 reuse one scratch Saved slot.
+        trunc = TrainStep(ctx, replace(base, loop_bptt=1), 2, 8)
+        assert trunc.bptt_start == 2
+        assert len({id(s) for s in trunc.saved}) == base.effective_layers - 2 * 2 + 1
+        trunc.set_params(params)
+        loss_trunc = trunc.loss(tokens)
+        assert loss_trunc == pytest.approx(loss_full, rel=1e-5, abs=1e-5)
+        prelude_g = trunc.grads["blocks.0.mlp.down.weight"].read(np.float32, int(np.prod(trunc.shapes["blocks.0.mlp.down.weight"])))
+        if loop_inject:
+            assert np.linalg.norm(prelude_g) > 0.0
+        else:
+            assert np.all(prelude_g == 0.0)
+        core_g = trunc.grads["blocks.1.mlp.down.weight"].read(np.float32, int(np.prod(trunc.shapes["blocks.1.mlp.down.weight"])))
+        assert np.linalg.norm(core_g) > 0.0
+
+
+@pytest.mark.parametrize("loop_inject", [False, True])
+@pytest.mark.parametrize("fp16", [False, True])
+def test_loop_norm_trainstep(ctx, rng, loop_inject, fp16):
+    """loop_norm applies RMSNorm at core start for loop_idx > 0 and backprops through loop_norm.weight."""
+    base = Dims(vocab_size=128, hidden=64, n_layers=4, n_heads=4, ffn=128, ctx=32, rope_theta=10000.0, eps=1e-6,
+                n_loops=3, n_prelude=1, n_coda=1, loop_inject=loop_inject, loop_norm=True, fp16=fp16)
+    params = make_params(rng, param_shapes(base))
+    tokens = make_tokens(rng, base, 2, 8)
+    with ctx.scope():
+        step = TrainStep(ctx, base, 2, 8)
+        assert "loop_norm.weight" in step.shapes
+        assert not hasattr(step, "params_f16")
+        step.set_params(params)
+        loss = step.loss(tokens)
+        assert np.isfinite(loss)
+        ln_grad = step.grads["loop_norm.weight"].read(np.float32, base.hidden)
+        assert np.linalg.norm(ln_grad) > 0.0
+
+        # Finite-difference check on loop_norm.weight in FP32.
+        if not fp16:
+            eps_fd = 1e-3
+            for idx in (0, 17, 63):
+                hi = {**params, "loop_norm.weight": params["loop_norm.weight"].copy()}
+                lo = {**params, "loop_norm.weight": params["loop_norm.weight"].copy()}
+                hi["loop_norm.weight"][idx] += eps_fd
+                lo["loop_norm.weight"][idx] -= eps_fd
+                step.set_params(hi)
+                l_hi = step.eval_loss(tokens)
+                step.set_params(lo)
+                l_lo = step.eval_loss(tokens)
+                fd = (l_hi - l_lo) / (2 * eps_fd)
+                assert abs(fd - float(ln_grad[idx])) <= 2e-3 + 2e-2 * abs(fd), (idx, fd, ln_grad[idx])
+
+        # Truncated BPTT with loop_norm=True still computes finite non-zero loop_norm.weight grad.
+        trunc = TrainStep(ctx, replace(base, loop_bptt=1), 2, 8)
+        trunc.set_params(params)
+        loss_trunc = trunc.loss(tokens)
+        assert loss_trunc == pytest.approx(loss, rel=1e-5, abs=1e-5)
+        ln_grad_trunc = trunc.grads["loop_norm.weight"].read(np.float32, base.hidden)
+        assert np.all(np.isfinite(ln_grad_trunc)) and np.linalg.norm(ln_grad_trunc) > 0.0
+
+
+def test_loop_norm_single_loop_zero_grad(ctx, rng):
+    """When n_loops == 1, loop_norm never runs in forward and its gradient is deterministically zero."""
+    d = replace(SMALL, loop_norm=True, n_loops=1)
+    params = make_params(rng, param_shapes(d))
+    tokens = make_tokens(rng, d, 2, 8)
+    with ctx.scope():
+        step = TrainStep(ctx, d, 2, 8)
+        step.set_params(params)
+        step.loss(tokens)
+        ln_grad = step.grads["loop_norm.weight"].read(np.float32, d.hidden)
+        assert np.all(ln_grad == 0.0)
+

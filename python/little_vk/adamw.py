@@ -102,6 +102,7 @@ class DeviceAdamW:
         # Passes added since the last step, and the weight that _acc_cmd was recorded with.
         self._pending, self._acc_weight = 0, None
         self._acc_cmd = ctx.cmd() if accumulate else None
+        self._clear_cmd = self._record_clear() if accumulate else None
         self._groups = {n: sumsq_groups(k) for n, k in self.sizes.items()}
         self._partial = {n: ctx.buffer(4 * g) for n, g in self._groups.items()}
         self._slots = sum(self._groups.values())
@@ -113,10 +114,20 @@ class DeviceAdamW:
         cmd = self.model.ctx.cmd().begin()
         for n in self.names:
             record(cmd, "sumsq", [self._grads[n], self._partial[n]], {"n": self.sizes[n]})
+        cmd.transfer_barrier(after=False)
         at = 0
         for n in self.names:
-            cmd.copy_to_host(self._partial[n], self._host, 4 * self._groups[n], 0, at)
+            cmd.copy_buf(self._partial[n], self._host, 4 * self._groups[n], 0, at)
             at += 4 * self._groups[n]
+        cmd.transfer_barrier(after=True)
+        return cmd.end()
+
+    def _record_clear(self):
+        cmd = self.model.ctx.cmd().begin()
+        cmd.transfer_barrier(after=False)
+        for b in self.acc.values():
+            cmd.fill_buf(b, 0)
+        cmd.transfer_barrier(after=True)
         return cmd.end()
 
     def _need_accumulate(self) -> None:
@@ -140,8 +151,7 @@ class DeviceAdamW:
     def clear_accumulated(self) -> None:
         """Drops the accumulated gradients. `step()` does this itself after the update."""
         self._need_accumulate()
-        for b in self.acc.values():
-            b.fill(0)
+        self._clear_cmd.submit()
         self._pending = 0
 
     def norm(self) -> float:
