@@ -566,8 +566,10 @@ class TrainStep:
         self._record_forward(cmd)
 
         # The logits now hold dlogits. The head's dW starts the embedding gradient.
-        self._dw(cmd, self.logits, self.hf, g["embed.weight"], v, h, barrier=False, f16dy=self.fp16, scale=1.0 / m)
-        self._dx(cmd, self.logits, self._w("embed.weight"), self.dh, v, h, f16dy=self.fp16, scale=1.0 / m)
+        # In fp16, activation gradients stay unscaled (O(1)) through backward to avoid FP16 subnormal underflow;
+        # parameter gradients are scaled by 1/m once at the end of the step.
+        self._dw(cmd, self.logits, self.hf, g["embed.weight"], v, h, barrier=False, f16dy=self.fp16, scale=1.0)
+        self._dx(cmd, self.logits, self._w("embed.weight"), self.dh, v, h, f16dy=self.fp16, scale=1.0)
         self._op(cmd, "rmsnorm_bw_dx", [xs[-1], p["norm.weight"], self.dh, self.dres, self.rinv], **norm_dims)
         self._op(cmd, "rmsnorm_bw_dg", [xs[-1], self.dh, self.rinv, g["norm.weight"]], M=m, K=h)
         p_end, core_end = d.n_prelude, d.n_layers - d.n_coda
@@ -594,14 +596,13 @@ class TrainStep:
 
             # dres is the gradient of this block's output, dmid of the mid residual.
             self._dw(cmd, self.dres, a.act, g[n + "mlp.down.weight"], h, f, barrier=False, accum=acc, f16b=self.fp16)
-            self._dx(cmd, self.dres, self._w(n + "mlp.down.weight"), self.dact, h, f,
-                     f16out=self.fp16, scale=float(m))
+            self._dx(cmd, self.dres, self._w(n + "mlp.down.weight"), self.dact, h, f, f16out=self.fp16)
             self._op(cmd, "swiglu_bw_f16" if self.fp16 else "swiglu_bw", [a.gu, self.dact, self.dgu],
                      M=m, F=f, lda=2 * f, ldo=f)
             self._dw(cmd, self.dgu, a.h2, g[n + "mlp.gate_up.weight"], 2 * f, h, barrier=False, accum=acc,
-                     f16dy=self.fp16, scale=1.0 / m)
+                     f16dy=self.fp16)
             self._dx(cmd, self.dgu, self._w(n + "mlp.gate_up.weight"), self.dh, 2 * f, h,
-                     f16dy=self.fp16, scale=1.0 / m)
+                     f16dy=self.fp16)
             self._op(cmd, "rmsnorm_bw_dx", [a.mid, p[n + "n2.weight"], self.dh, self.dmid, self.rinv], **norm_dims)
             dg(a.mid, self.dh, n + "n2.weight")
             self._op(cmd, "axpy", [self.dres, self.dmid], **flat)
@@ -645,6 +646,11 @@ class TrainStep:
         if bptt_start == 0 or d.loop_inject:
             self._op(cmd, "embed_scatter", [self.dres, self.rows, self.ofs, g["embed.weight"]],
                      barrier=False, V=v, K=h, ldx=h, lde=h)
+        if self.fp16:
+            cmd.barrier()
+            inv_m = 1.0 / m
+            for name, shape in self.shapes.items():
+                self._op(cmd, "scale", [g[name]], barrier=False, n=math.prod(shape), a=inv_m)
         cmd.transfer_barrier(after=True)
         return cmd.end()
 

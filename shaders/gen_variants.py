@@ -121,6 +121,7 @@ add("argmax", "argmax.comp", 2, 4)
 
 # Training ops (python/little_vk/trainops.py).
 add("axpy", "axpy.comp", 2, 8)
+add("scale", "axpy.comp", 1, 8, "SCALE=1")
 add("embed_rows", "embed_gather.comp", 3, 12, "ROWS=1")
 add("embed_scatter", "embed_scatter.comp", 4, 12)
 add("rmsnorm_bw_dx", "rmsnorm_bw.comp", 5, 8, "DX=1")

@@ -175,6 +175,11 @@ def _axpy(d):
     return push("If", n, d["a"]), (d.fit("n", ceil_div(n, 256)),)
 
 
+def _scale(d):
+    n = d.pos("n")
+    return push("If", n, d["a"]), (min(ceil_div(n, 256), MAX_GRID),)
+
+
 def sumsq_groups(n: int) -> int:
     """The number of partial sums that sumsq writes for n elements."""
     return min(SUMSQ_MAX_GROUPS, ceil_div(n, 256))
@@ -222,6 +227,7 @@ OPS = {
     "swiglu_bw": Op("act_swiglu_bw", 3, _swiglu_bw),
     "swiglu_bw_f16": Op("act_swiglu_bw_f16", 3, _swiglu_bw),
     "axpy": Op("axpy", 2, _axpy),
+    "scale": Op("scale", 1, _scale),
     "sumsq": Op("sumsq", 2, _sumsq),
     "adamw": Op("adamw", 4, _adamw),
     "f32_to_f16": Op("f32_to_f16", 2, _f32_to_f16),

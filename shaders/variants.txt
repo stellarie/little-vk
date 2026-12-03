@@ -325,6 +325,7 @@ attn_decode|attn_decode.comp|4|16|
 embed_gather|embed_gather.comp|3|8|
 argmax|argmax.comp|2|4|
 axpy|axpy.comp|2|8|
+scale|axpy.comp|1|8|SCALE=1
 embed_rows|embed_gather.comp|3|12|ROWS=1
 embed_scatter|embed_scatter.comp|4|12|
 rmsnorm_bw_dx|rmsnorm_bw.comp|5|8|DX=1
