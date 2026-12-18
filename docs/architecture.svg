@@ -1,0 +1,194 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="744" viewBox="0 0 1180 744" role="img" aria-label="little-vk architecture from host callers through the Python API, C host library, and Vulkan 1.3 runtime to GLSL and SPIR-V compute shaders.">
+  <defs>
+    <filter id="shadow" x="-6%" y="-6%" width="112%" height="116%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#3d2f4a" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arr-pink" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#e0679a"/>
+    </marker>
+    <marker id="arr-violet" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#8b6fd6"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#e8b84a"/>
+    </marker>
+    <marker id="arr-ink" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6d5c7d"/>
+    </marker>
+    <style>
+      .sans { font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; fill: #3d2f4a; }
+      .muted { font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; fill: #6d5c7d; }
+      .mono { font-family: "Cascadia Code", "Consolas", "SFMono-Regular", Menlo, monospace; fill: #3d2f4a; }
+      .title { font-size: 22px; font-weight: 700; letter-spacing: -0.2px; }
+      .subtitle { font-size: 13px; font-weight: 400; }
+      .sec-label { font-size: 11.5px; font-weight: 700; letter-spacing: 0.4px; }
+      .card-title { font-size: 14px; font-weight: 700; }
+      .card-sub { font-size: 11.6px; font-weight: 400; }
+      .card-code { font-size: 10.6px; font-weight: 500; }
+      .badge-txt { font-size: 10px; font-weight: 600; }
+      .edge-lbl { font-size: 10.4px; font-weight: 600; }
+      .legend-txt { font-size: 11.4px; font-weight: 500; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="1180" height="744" fill="#fffdfe"/>
+  <rect x="10" y="10" width="1160" height="724" rx="20" fill="#fffdfe" stroke="#efe5f2" stroke-width="1.5"/>
+
+  <text x="590.0" y="40" text-anchor="middle" class="sans title">little-vk Architecture</text>
+  <text x="590.0" y="62" text-anchor="middle" class="muted subtitle">Host callers, Python API, C11 ctypes bridge, Vulkan 1.3 compute runtime, and GLSL/SPIR-V shaders</text>
+  <text x="90" y="88" class="sans sec-label" style="fill:#8b6fd6;">HOST APPS &amp; CALLERS</text>
+  <rect x="90" y="98" width="310" height="76" rx="16" fill="#f4f0fd" stroke="#8b6fd6" stroke-width="2" filter="url(#shadow)"/>
+  <text x="105" y="125" class="mono card-title" style="font-size:13.8px;">little-infer</text>
+  <rect x="320.0" y="110" width="68.0" height="20" rx="10" fill="#e6defa"/>
+  <text x="354.0" y="123.5" text-anchor="middle" class="sans badge-txt" style="fill:#8b6fd6;">host repo</text>
+  <text x="105" y="144" class="sans card-sub" style="font-size:11.5px;">Inference and training caller</text>
+  <text x="105" y="162" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">backend.py · vk_step.py</text>
+
+  <rect x="435" y="98" width="310" height="76" rx="16" fill="#f4f0fd" stroke="#8b6fd6" stroke-width="2" filter="url(#shadow)"/>
+  <text x="450" y="125" class="sans card-title" style="font-size:13.8px;">Python Caller</text>
+  <rect x="677.0" y="110" width="56.0" height="20" rx="10" fill="#e6defa"/>
+  <text x="705.0" y="123.5" text-anchor="middle" class="sans badge-txt" style="fill:#8b6fd6;">numpy</text>
+  <text x="450" y="144" class="sans card-sub" style="font-size:11.5px;">Direct little_vk API caller</text>
+  <text x="450" y="162" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">mimi-chess · custom scripts</text>
+
+  <rect x="780" y="98" width="310" height="76" rx="16" fill="#f4f0fd" stroke="#8b6fd6" stroke-width="2" filter="url(#shadow)"/>
+  <text x="795" y="125" class="mono card-title" style="font-size:13.8px;">bench/ &amp; tests/</text>
+  <rect x="1010.0" y="110" width="68.0" height="20" rx="10" fill="#e6defa"/>
+  <text x="1044.0" y="123.5" text-anchor="middle" class="sans badge-txt" style="fill:#8b6fd6;">625 tests</text>
+  <text x="795" y="144" class="sans card-sub" style="font-size:11.5px;">Throughput and correctness suite</text>
+  <text x="795" y="162" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">train_step_dev.py · pytest</text>
+
+  <line x1="245" y1="174" x2="245" y2="208" stroke="#8b6fd6" stroke-width="2" marker-start="url(#arr-violet)"/>
+  <line x1="245" y1="208" x2="245" y2="246" stroke="#8b6fd6" stroke-width="2" marker-end="url(#arr-violet)"/>
+  <line x1="590" y1="174" x2="590" y2="208" stroke="#8b6fd6" stroke-width="2" marker-start="url(#arr-violet)"/>
+  <line x1="590" y1="208" x2="590" y2="246" stroke="#8b6fd6" stroke-width="2" marker-end="url(#arr-violet)"/>
+  <line x1="935" y1="174" x2="935" y2="208" stroke="#8b6fd6" stroke-width="2" marker-start="url(#arr-violet)"/>
+  <line x1="935" y1="208" x2="935" y2="246" stroke="#8b6fd6" stroke-width="2" marker-end="url(#arr-violet)"/>
+  <line x1="245" y1="208" x2="935" y2="208" stroke="#8b6fd6" stroke-width="2"/>
+  <rect x="501.0" y="198.0" width="178.0" height="20" rx="10" fill="#fffdfe" stroke="#8b6fd6" stroke-width="1"/>
+  <text x="590.0" y="211.6" text-anchor="middle" class="sans edge-lbl" style="fill:#8b6fd6;">Python calls / NumPy arrays</text>
+
+  <text x="90" y="238" class="sans sec-label" style="fill:#e0679a;">PYTHON API</text>
+  <rect x="90" y="248" width="310" height="94" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="105" y="275" class="sans card-title" style="font-size:13.8px;">Inference API</text>
+  <rect x="320.0" y="260" width="68.0" height="20" rx="10" fill="#fadce9"/>
+  <text x="354.0" y="273.5" text-anchor="middle" class="sans badge-txt" style="fill:#e0679a;">4 formats</text>
+  <text x="105" y="297" class="sans card-sub" style="font-size:11.5px;">Dense, grouped MoE, packing</text>
+  <text x="105" y="315" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">kernels.py · moe.py · pack.py</text>
+  <text x="105" y="332" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">f32 / f16 / q8 / t2 · DecodeNet</text>
+
+  <rect x="435" y="248" width="310" height="94" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="450" y="275" class="sans card-title" style="font-size:13.8px;">Core host.py</text>
+  <rect x="679.0" y="260" width="54.0" height="20" rx="10" fill="#fadce9"/>
+  <text x="706.0" y="273.5" text-anchor="middle" class="sans badge-txt" style="fill:#e0679a;">ctypes</text>
+  <text x="450" y="297" class="sans card-sub" style="font-size:11.5px;">Context, buffers, pipelines, cmds</text>
+  <text x="450" y="315" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">Ctx · Buf · Pipe · Cmd · push()</text>
+  <text x="450" y="332" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">Loads MANIFEST (variants.txt)</text>
+
+  <rect x="780" y="248" width="310" height="94" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="795" y="275" class="sans card-title" style="font-size:13.8px;">Training API</text>
+  <rect x="1004.0" y="260" width="74.0" height="20" rx="10" fill="#fadce9"/>
+  <text x="1041.0" y="273.5" text-anchor="middle" class="sans badge-txt" style="fill:#e0679a;">FP32 / FP16</text>
+  <text x="795" y="297" class="sans card-sub" style="font-size:11.5px;">Device-resident step &amp; AdamW</text>
+  <text x="795" y="315" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">trainstep.py · adamw.py</text>
+  <text x="795" y="332" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">trainops.py · backward.py</text>
+
+  <line x1="400" y1="295" x2="433" y2="295" stroke="#e0679a" stroke-width="2" marker-start="url(#arr-pink)" marker-end="url(#arr-pink)"/>
+
+  <line x1="780" y1="295" x2="747" y2="295" stroke="#e0679a" stroke-width="2" marker-start="url(#arr-pink)" marker-end="url(#arr-pink)"/>
+
+  <line x1="590" y1="344" x2="590" y2="414" stroke="#e0679a" stroke-width="2" marker-start="url(#arr-pink)" marker-end="url(#arr-pink)"/>
+
+  <rect x="551.0" y="369.0" width="78.0" height="20" rx="10" fill="#fffdfe" stroke="#e0679a" stroke-width="1"/>
+  <text x="590.0" y="382.6" text-anchor="middle" class="sans edge-lbl" style="fill:#e0679a;">ctypes ABI</text>
+
+  <text x="90" y="406" class="sans sec-label" style="fill:#e0679a;">NATIVE C HOST &amp; VULKAN 1.3 RUNTIME</text>
+  <rect x="90" y="416" width="310" height="94" rx="16" fill="#fef9ec" stroke="#e8b84a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="105" y="443" class="mono card-title" style="font-size:13.8px;">liblittle_vk.dll / .so</text>
+  <rect x="328.0" y="428" width="60.0" height="20" rx="10" fill="#f8ecc7"/>
+  <text x="358.0" y="441.5" text-anchor="middle" class="sans badge-txt" style="fill:#e8b84a;">artifact</text>
+  <text x="105" y="465" class="sans card-sub" style="font-size:11.5px;">Built by CMake 3.20+ (static Win)</text>
+  <text x="105" y="483" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">build/ · LITTLE_VK_BUILD</text>
+  <text x="105" y="500" class="sans card-sub" style="font-size:11.5px;">Loaded via ctypes.CDLL</text>
+
+  <rect x="435" y="416" width="310" height="94" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="450" y="443" class="mono card-title" style="font-size:13.8px;">src/vkhost.c</text>
+  <rect x="689.0" y="428" width="44.0" height="20" rx="10" fill="#fadce9"/>
+  <text x="711.0" y="441.5" text-anchor="middle" class="sans badge-txt" style="fill:#e0679a;">C11</text>
+  <text x="450" y="465" class="sans card-sub" style="font-size:11.5px;">Thin vkh_* runtime host</text>
+  <text x="450" y="483" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">platform_posix.c / _win32.c</text>
+  <text x="450" y="500" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">VKH_MAX_BUFS=12 · PUSH=128</text>
+
+  <rect x="780" y="416" width="310" height="94" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="795" y="443" class="sans card-title" style="font-size:13.8px;">Vulkan 1.3 Runtime</text>
+  <rect x="1024.0" y="428" width="54.0" height="20" rx="10" fill="#fadce9"/>
+  <text x="1051.0" y="441.5" text-anchor="middle" class="sans badge-txt" style="fill:#e0679a;">driver</text>
+  <text x="795" y="465" class="sans card-sub" style="font-size:11.5px;">dlopen / LoadLibraryA at run time</text>
+  <text x="795" y="483" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">libvulkan.so.1 / vulkan-1.dll</text>
+  <text x="795" y="500" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">VK_KHR_push_descriptor · 1 queue</text>
+
+  <line x1="400" y1="463" x2="433" y2="463" stroke="#e8b84a" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arr-amber)"/>
+
+  <line x1="747" y1="463" x2="778" y2="463" stroke="#e0679a" stroke-width="2" marker-start="url(#arr-pink)" marker-end="url(#arr-pink)"/>
+
+  <line x1="504" y1="582" x2="504" y2="512" stroke="#e8b84a" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arr-amber)"/>
+
+  <rect x="470.0" y="537.0" width="68.0" height="20" rx="10" fill="#fffdfe" stroke="#e8b84a" stroke-width="1"/>
+  <text x="504.0" y="550.6" text-anchor="middle" class="sans edge-lbl" style="fill:#e8b84a;">read .spv</text>
+
+  <line x1="816" y1="512" x2="816" y2="582" stroke="#e0679a" stroke-width="2" marker-end="url(#arr-pink)"/>
+
+  <rect x="785.0" y="537.0" width="62.0" height="20" rx="10" fill="#fffdfe" stroke="#e0679a" stroke-width="1"/>
+  <text x="816.0" y="550.6" text-anchor="middle" class="sans edge-lbl" style="fill:#e0679a;">dispatch</text>
+
+  <line x1="990" y1="512" x2="990" y2="582" stroke="#e0679a" stroke-width="2" marker-end="url(#arr-pink)"/>
+
+  <rect x="959.0" y="537.0" width="62.0" height="20" rx="10" fill="#fffdfe" stroke="#e0679a" stroke-width="1"/>
+  <text x="990.0" y="550.6" text-anchor="middle" class="sans edge-lbl" style="fill:#e0679a;">dispatch</text>
+
+  <text x="48" y="574" class="sans sec-label" style="fill:#e8b84a;">SHADER ARTIFACTS &amp; COMPUTE KERNELS</text>
+  <rect x="48" y="584" width="244" height="94" rx="16" fill="#fef9ec" stroke="#e8b84a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="63" y="611" class="mono card-title" style="font-size:13.5px;">shaders/*.comp</text>
+  <rect x="222.0" y="596" width="58.0" height="20" rx="10" fill="#f8ecc7"/>
+  <text x="251.0" y="609.5" text-anchor="middle" class="sans badge-txt" style="fill:#e8b84a;">27 files</text>
+  <text x="63" y="633" class="sans card-sub" style="font-size:11.5px;">GLSL 450 + common.glsl</text>
+  <text x="63" y="651" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">gen_variants.py -&gt; variants.txt</text>
+  <text x="63" y="668" class="sans card-sub" style="font-size:11.5px;">354 compiled variants</text>
+
+  <rect x="328" y="584" width="244" height="94" rx="16" fill="#fef9ec" stroke="#e8b84a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="343" y="611" class="mono card-title" style="font-size:11.4px;">build/shaders/*.spv</text>
+  <rect x="496.0" y="596" width="64.0" height="20" rx="10" fill="#f8ecc7"/>
+  <text x="528.0" y="609.5" text-anchor="middle" class="sans badge-txt" style="fill:#e8b84a;">354 files</text>
+  <text x="343" y="633" class="sans card-sub" style="font-size:11.5px;">Compiled at build time</text>
+  <text x="343" y="651" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">glslang -V --target-env vulkan1.3</text>
+  <text x="343" y="668" class="sans card-sub" style="font-size:11.5px;">1 SPIR-V binary per variant</text>
+
+  <rect x="608" y="584" width="244" height="94" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="623" y="611" class="sans card-title" style="font-size:13.5px;">GEMM &amp; MoE</text>
+  <rect x="778.0" y="596" width="62.0" height="20" rx="10" fill="#fadce9"/>
+  <text x="809.0" y="609.5" text-anchor="middle" class="sans badge-txt" style="fill:#e0679a;">compute</text>
+  <text x="623" y="633" class="sans card-sub" style="font-size:11.5px;">Tiled GEMM, GEMV, grouped MoE</text>
+  <text x="623" y="651" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">gemm_fp · gemm_bw · gemv_*</text>
+  <text x="623" y="668" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">f32 / f16 / q8 / t2 · PK_F16</text>
+
+  <rect x="888" y="584" width="244" height="94" rx="16" fill="#fdf2f7" stroke="#e0679a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="903" y="611" class="sans card-title" style="font-size:13.5px;">Attn &amp; Train Ops</text>
+  <rect x="1058.0" y="596" width="62.0" height="20" rx="10" fill="#fadce9"/>
+  <text x="1089.0" y="609.5" text-anchor="middle" class="sans badge-txt" style="fill:#e0679a;">compute</text>
+  <text x="903" y="633" class="sans card-sub" style="font-size:11.5px;">LDS FlashAttention &amp; optimizer</text>
+  <text x="903" y="651" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">attn_train · rmsnorm · rope</text>
+  <text x="903" y="668" class="mono card-code" style="font-size:10.3px;fill:#6d5c7d;">swiglu · softmax_ce · adamw</text>
+
+  <line x1="292" y1="631" x2="326" y2="631" stroke="#e8b84a" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arr-amber)"/>
+
+  <rect x="190.0" y="704" width="16" height="14" rx="5" fill="#f4f0fd" stroke="#8b6fd6" stroke-width="1.8"/>
+  <text x="214.0" y="715.2" class="muted legend-txt">Host / caller</text>
+  <rect x="331.2" y="704" width="16" height="14" rx="5" fill="#fdf2f7" stroke="#e0679a" stroke-width="1.8"/>
+  <text x="355.2" y="715.2" class="muted legend-txt">little-vk component</text>
+  <rect x="510.8" y="704" width="16" height="14" rx="5" fill="#fef9ec" stroke="#e8b84a" stroke-width="1.8"/>
+  <text x="534.8" y="715.2" class="muted legend-txt">File / build artifact</text>
+  <line x1="703.2" y1="711" x2="723.2" y2="711" stroke="#6d5c7d" stroke-width="2" marker-end="url(#arr-ink)"/>
+  <text x="727.2" y="715.2" class="muted legend-txt">Call / dispatch</text>
+  <line x1="857.2" y1="711" x2="877.2" y2="711" stroke="#e8b84a" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arr-amber)"/>
+  <text x="881.2" y="715.2" class="muted legend-txt">File read / write</text>
+
+</svg>
