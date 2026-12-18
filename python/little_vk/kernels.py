@@ -123,6 +123,7 @@ class Dense:
                 self.xq = ctx.zeros(max(m, 1) * self.kp)
                 self.xs = ctx.zeros(max(m, 1) * 4)
                 self.xsum = ctx.zeros(max(m, 1) * self.nbx * 4)
+        self._run_cmd = None
         self.set_variant(variant)
 
     # -- variant selection ------------------------------------------------
@@ -228,7 +229,9 @@ class Dense:
 
     def run(self, x: np.ndarray) -> np.ndarray:
         self.set_x(x)
-        cmd = self.ctx.cmd().begin()
+        if self._run_cmd is None:
+            self._run_cmd = self.ctx.cmd()
+        cmd = self._run_cmd.begin()
         self.record(cmd)
         cmd.end().submit()
         out = self.y.read(np.float32, self.m * self.ldy).reshape(self.m, self.ldy)

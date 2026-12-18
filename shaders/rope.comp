@@ -1,0 +1,29 @@
+#version 450
+// RoPE in place on the first `heads` heads of each row of x[M, ld], as apply_rope in train/model.py:
+// element i of a head pairs with element i + hd/2. cos and sin are [T, hd/2]; row m uses position m % T.
+// INV rotates by the negative angle, which is the backward of the rotation.
+// Buffers: x, cos, sin. One invocation per pair, workgroup row m = gl_WorkGroupID.y.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer C { float cs[]; };
+layout(std430, binding = 2) readonly buffer S { float sn[]; };
+layout(push_constant) uniform P { uint ld; uint hd; uint T; uint pairs; } pc;
+void main()
+{
+    uint j = gl_GlobalInvocationID.x;
+    if (j >= pc.pairs) return;
+    uint m = gl_WorkGroupID.y;
+    uint h2 = pc.hd / 2u;
+    uint lo = m * pc.ld + (j / h2) * pc.hd + j % h2;
+    uint tab = (m % pc.T) * h2 + j % h2;
+    float c = cs[tab];
+#ifdef INV
+    float s = -sn[tab];
+#else
+    float s = sn[tab];
+#endif
+    float a = x[lo];
+    float b = x[lo + h2];
+    x[lo] = a * c - b * s;
+    x[lo + h2] = b * c + a * s;
+}

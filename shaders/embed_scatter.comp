@@ -1,0 +1,22 @@
+#version 450
+// Backward of the embedding gather: de[v,k] += sum of dx[r,k] over the rows r with token v.
+// Buffers: dx, rows, ofs, de. The host sorts the row indices by token into rows[] and gives
+// the first position of each token in ofs[v], ofs[V] = M, so one workgroup row writes each
+// vocabulary row and repeated tokens need no atomics. A token that never occurs is untouched.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Dx { float dx[]; };
+layout(std430, binding = 1) readonly buffer Rows { int rows[]; };
+layout(std430, binding = 2) readonly buffer Ofs { int ofs[]; };
+layout(std430, binding = 3) buffer De { float de[]; };
+layout(push_constant) uniform P { uint K; uint ldx; uint lde; } pc;
+void main()
+{
+    uint k = gl_GlobalInvocationID.x;
+    uint v = gl_WorkGroupID.y;
+    int first = ofs[v];
+    int last = ofs[v + 1u];
+    if (k >= pc.K || first == last) return;
+    float s = 0.0;
+    for (int j = first; j < last; j++) s += dx[uint(rows[j]) * pc.ldx + k];
+    de[v * pc.lde + k] += s;
+}

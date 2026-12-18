@@ -1,0 +1,698 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// LDS-tiled causal FlashAttention for training (FP32 math), one KV head shared by H query heads.
+// qkv is [M, ld]: q at column 0 (H heads of hd), k at H*hd, v at (H+1)*hd. Row m = b*T + t.
+// The T x T probabilities are never stored: p[t,s] = exp(scale * q[t].k[s] - lse[t]).
+// lse and c are [M, H].
+// FWD:    3D grid (ceil_div(T, 64), H, B), local_size_x=64, BR=64, BC=16. Buffers: qkv, y, lse.
+// BW_ROW: 3D grid (ceil_div(T, 64), H, B), local_size_x=64, BR=64, BC=16. Buffers: qkv, dy, lse, c, dqkv.
+// BW_COL: 2D grid (ceil_div(T, 32), B),    local_size_x=32, BC=32, BR=16. Buffers: qkv, dy, lse, c, dqkv.
+#define HD_MAX 128u
+#define HD_TILE 32u
+
+layout(push_constant) uniform P { uint M; uint T; uint H; uint hd; uint ld; uint ldy; float scale; } pc;
+
+#ifdef FWD
+#define BR 64u
+#define BC 16u
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Qkv { float qkv[]; };
+layout(std430, binding = 1) buffer Y { float y[]; };
+layout(std430, binding = 2) buffer Lse { float lse[]; };
+
+shared float Ks[BC][33];
+shared float Vs[BC][33];
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint r0 = gl_WorkGroupID.x * BR;
+    uint h = gl_WorkGroupID.y;
+    uint b = gl_WorkGroupID.z;
+    uint t = r0 + tid;
+    bool valid_t = t < pc.T;
+    uint first = b * pc.T;
+    uint m = first + t;
+    uint qo = m * pc.ld + h * pc.hd;
+    uint yo = m * pc.ldy + h * pc.hd;
+    uint kc = pc.H * pc.hd;
+    uint vc = kc + pc.hd;
+    uint c_end = min(r0 + BR, pc.T);
+
+    float q_reg[HD_TILE];
+    float acc[HD_TILE];
+
+    if (pc.hd <= HD_TILE) {
+        [[unroll]] for (uint d = 0u; d < HD_TILE; d++) {
+            q_reg[d] = (valid_t && d < pc.hd) ? qkv[qo + d] : 0.0;
+            acc[d] = 0.0;
+        }
+        float mx = -3.0e38;
+        float l = 0.0;
+
+        for (uint c0 = 0u; c0 < c_end; c0 += BC) {
+            [[unroll]] for (uint idx = tid; idx < BC * HD_TILE; idx += BR) {
+                uint j = idx >> 5u;
+                uint d = idx & 31u;
+                uint s = c0 + j;
+                if (s < pc.T && d < pc.hd) {
+                    uint row = (first + s) * pc.ld;
+                    Ks[j][d] = qkv[row + kc + d];
+                    Vs[j][d] = qkv[row + vc + d];
+                } else {
+                    Ks[j][d] = 0.0;
+                    Vs[j][d] = 0.0;
+                }
+            }
+            barrier();
+
+            if (valid_t && c0 <= t) {
+                float sc[BC];
+                float m_blk = -3.0e38;
+                [[unroll]] for (uint j = 0u; j < BC; j++) {
+                    if (c0 + j <= t) {
+                        float dot_qk = 0.0;
+                        [[unroll]] for (uint d = 0u; d < HD_TILE; d++) dot_qk += q_reg[d] * Ks[j][d];
+                        float val = dot_qk * pc.scale;
+                        sc[j] = val;
+                        m_blk = max(m_blk, val);
+                    } else {
+                        sc[j] = -3.0e38;
+                    }
+                }
+                float m_new = max(mx, m_blk);
+                float corr = exp(mx - m_new);
+                l *= corr;
+                [[unroll]] for (uint d = 0u; d < HD_TILE; d++) acc[d] *= corr;
+                [[unroll]] for (uint j = 0u; j < BC; j++) {
+                    if (c0 + j <= t) {
+                        float p = exp(sc[j] - m_new);
+                        l += p;
+                        [[unroll]] for (uint d = 0u; d < HD_TILE; d++) acc[d] += p * Vs[j][d];
+                    }
+                }
+                mx = m_new;
+            }
+            barrier();
+        }
+
+        if (valid_t) {
+            lse[m * pc.H + h] = mx + log(l);
+            float inv_l = 1.0 / l;
+            [[unroll]] for (uint d = 0u; d < HD_TILE; d++) {
+                if (d < pc.hd) y[yo + d] = acc[d] * inv_l;
+            }
+        }
+    } else {
+        // General path for 32 < hd <= 128: tile head_dim in chunks of 32.
+        for (uint d = 0u; d < HD_TILE; d++) acc[d] = 0.0;
+        float mx = -3.0e38;
+        float l = 0.0;
+
+        for (uint c0 = 0u; c0 < c_end; c0 += BC) {
+            float sc[BC];
+            for (uint j = 0u; j < BC; j++) sc[j] = 0.0;
+
+            for (uint d0 = 0u; d0 < pc.hd; d0 += HD_TILE) {
+                for (uint idx = tid; idx < BC * HD_TILE; idx += BR) {
+                    uint j = idx >> 5u;
+                    uint d = idx & 31u;
+                    uint s = c0 + j;
+                    uint gd = d0 + d;
+                    if (s < pc.T && gd < pc.hd) {
+                        uint row = (first + s) * pc.ld;
+                        Ks[j][d] = qkv[row + kc + gd];
+                        if (d0 == 0u) Vs[j][d] = qkv[row + vc + gd];
+                    } else {
+                        Ks[j][d] = 0.0;
+                        if (d0 == 0u) Vs[j][d] = 0.0;
+                    }
+                }
+                barrier();
+
+                if (valid_t && c0 <= t) {
+                    uint d_lim = min(HD_TILE, pc.hd - d0);
+                    for (uint d = 0u; d < d_lim; d++) q_reg[d] = qkv[qo + d0 + d];
+                    for (uint j = 0u; j < BC; j++) {
+                        if (c0 + j <= t) {
+                            float dot_qk = 0.0;
+                            for (uint d = 0u; d < d_lim; d++) dot_qk += q_reg[d] * Ks[j][d];
+                            sc[j] += dot_qk;
+                        }
+                    }
+                }
+                barrier();
+            }
+
+            if (valid_t && c0 <= t) {
+                float m_blk = -3.0e38;
+                for (uint j = 0u; j < BC; j++) {
+                    if (c0 + j <= t) {
+                        sc[j] *= pc.scale;
+                        m_blk = max(m_blk, sc[j]);
+                    } else {
+                        sc[j] = -3.0e38;
+                    }
+                }
+                float m_new = max(mx, m_blk);
+                float corr = exp(mx - m_new);
+                l *= corr;
+                for (uint d = 0u; d < HD_TILE; d++) acc[d] *= corr;
+                for (uint j = 0u; j < BC; j++) {
+                    if (c0 + j <= t) {
+                        float p = exp(sc[j] - m_new);
+                        l += p;
+                        for (uint d = 0u; d < HD_TILE; d++) acc[d] += p * Vs[j][d];
+                    }
+                }
+                mx = m_new;
+            }
+            barrier();
+        }
+
+        float lse_val = 0.0;
+        if (valid_t) {
+            lse_val = mx + log(l);
+            lse[m * pc.H + h] = lse_val;
+            float inv_l = 1.0 / l;
+            for (uint d = 0u; d < HD_TILE; d++) y[yo + d] = acc[d] * inv_l;
+        }
+
+        for (uint vd0 = HD_TILE; vd0 < pc.hd; vd0 += HD_TILE) {
+            uint vd_lim = min(HD_TILE, pc.hd - vd0);
+            for (uint d = 0u; d < HD_TILE; d++) acc[d] = 0.0;
+
+            for (uint c0 = 0u; c0 < c_end; c0 += BC) {
+                float sc[BC];
+                for (uint j = 0u; j < BC; j++) sc[j] = 0.0;
+
+                for (uint d0 = 0u; d0 < pc.hd; d0 += HD_TILE) {
+                    for (uint idx = tid; idx < BC * HD_TILE; idx += BR) {
+                        uint j = idx >> 5u;
+                        uint d = idx & 31u;
+                        uint s = c0 + j;
+                        uint gd = d0 + d;
+                        if (s < pc.T && gd < pc.hd) {
+                            uint row = (first + s) * pc.ld;
+                            Ks[j][d] = qkv[row + kc + gd];
+                            if (d0 == vd0) Vs[j][d] = qkv[row + vc + gd];
+                        } else {
+                            Ks[j][d] = 0.0;
+                            if (d0 == vd0) Vs[j][d] = 0.0;
+                        }
+                    }
+                    barrier();
+
+                    if (valid_t && c0 <= t) {
+                        uint d_lim = min(HD_TILE, pc.hd - d0);
+                        for (uint d = 0u; d < d_lim; d++) q_reg[d] = qkv[qo + d0 + d];
+                        for (uint j = 0u; j < BC; j++) {
+                            if (c0 + j <= t) {
+                                float dot_qk = 0.0;
+                                for (uint d = 0u; d < d_lim; d++) dot_qk += q_reg[d] * Ks[j][d];
+                                sc[j] += dot_qk;
+                            }
+                        }
+                    }
+                    barrier();
+                }
+
+                if (valid_t && c0 <= t) {
+                    for (uint j = 0u; j < BC; j++) {
+                        if (c0 + j <= t) {
+                            float p = exp(sc[j] * pc.scale - lse_val);
+                            for (uint d = 0u; d < vd_lim; d++) acc[d] += p * Vs[j][d];
+                        }
+                    }
+                }
+                barrier();
+            }
+
+            if (valid_t) {
+                for (uint d = 0u; d < vd_lim; d++) y[yo + vd0 + d] = acc[d];
+            }
+        }
+    }
+}
+#endif
+
+#if defined(BW_ROW) || defined(BW_COL)
+layout(std430, binding = 0) readonly buffer Qkv { float qkv[]; };
+layout(std430, binding = 1) readonly buffer Dy { float dy[]; };
+layout(std430, binding = 2) readonly buffer Lse { float lse[]; };
+layout(std430, binding = 4) buffer Dqkv { float dqkv[]; };
+#endif
+
+#ifdef BW_ROW
+#define BR 64u
+#define BC 16u
+layout(local_size_x = 64) in;
+layout(std430, binding = 3) buffer C { float c[]; };
+
+shared float Ks[BC][33];
+shared float Vs[BC][33];
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint r0 = gl_WorkGroupID.x * BR;
+    uint h = gl_WorkGroupID.y;
+    uint b = gl_WorkGroupID.z;
+    uint t = r0 + tid;
+    bool valid_t = t < pc.T;
+    uint first = b * pc.T;
+    uint m = first + t;
+    uint qo = m * pc.ld + h * pc.hd;
+    uint go = m * pc.ldy + h * pc.hd;
+    uint kc = pc.H * pc.hd;
+    uint vc = kc + pc.hd;
+    uint c_end = min(r0 + BR, pc.T);
+    float lse_val = valid_t ? lse[m * pc.H + h] : 0.0;
+
+    float q_reg[HD_TILE];
+    float dy_reg[HD_TILE];
+    float dq[HD_TILE];
+
+    if (pc.hd <= HD_TILE) {
+        [[unroll]] for (uint d = 0u; d < HD_TILE; d++) {
+            q_reg[d] = (valid_t && d < pc.hd) ? qkv[qo + d] : 0.0;
+            dy_reg[d] = (valid_t && d < pc.hd) ? dy[go + d] : 0.0;
+            dq[d] = 0.0;
+        }
+
+        // Pass 1: compute ct = sum_{s<=t} p[t,s] * (dy[t] . v[s]).
+        float ct = 0.0;
+        for (uint c0 = 0u; c0 < c_end; c0 += BC) {
+            [[unroll]] for (uint idx = tid; idx < BC * HD_TILE; idx += BR) {
+                uint j = idx >> 5u;
+                uint d = idx & 31u;
+                uint s = c0 + j;
+                if (s < pc.T && d < pc.hd) {
+                    uint row = (first + s) * pc.ld;
+                    Ks[j][d] = qkv[row + kc + d];
+                    Vs[j][d] = qkv[row + vc + d];
+                } else {
+                    Ks[j][d] = 0.0;
+                    Vs[j][d] = 0.0;
+                }
+            }
+            barrier();
+
+            if (valid_t && c0 <= t) {
+                [[unroll]] for (uint j = 0u; j < BC; j++) {
+                    if (c0 + j <= t) {
+                        float sc = 0.0;
+                        float gs = 0.0;
+                        [[unroll]] for (uint d = 0u; d < HD_TILE; d++) {
+                            sc += q_reg[d] * Ks[j][d];
+                            gs += dy_reg[d] * Vs[j][d];
+                        }
+                        ct += exp(sc * pc.scale - lse_val) * gs;
+                    }
+                }
+            }
+            barrier();
+        }
+        if (valid_t) c[m * pc.H + h] = ct;
+
+        // Pass 2: compute dq[t] = scale * sum_{s<=t} p * (gs - ct) * k[s].
+        for (uint c0 = 0u; c0 < c_end; c0 += BC) {
+            [[unroll]] for (uint idx = tid; idx < BC * HD_TILE; idx += BR) {
+                uint j = idx >> 5u;
+                uint d = idx & 31u;
+                uint s = c0 + j;
+                if (s < pc.T && d < pc.hd) {
+                    uint row = (first + s) * pc.ld;
+                    Ks[j][d] = qkv[row + kc + d];
+                    Vs[j][d] = qkv[row + vc + d];
+                } else {
+                    Ks[j][d] = 0.0;
+                    Vs[j][d] = 0.0;
+                }
+            }
+            barrier();
+
+            if (valid_t && c0 <= t) {
+                [[unroll]] for (uint j = 0u; j < BC; j++) {
+                    if (c0 + j <= t) {
+                        float sc = 0.0;
+                        float gs = 0.0;
+                        [[unroll]] for (uint d = 0u; d < HD_TILE; d++) {
+                            sc += q_reg[d] * Ks[j][d];
+                            gs += dy_reg[d] * Vs[j][d];
+                        }
+                        float ds = exp(sc * pc.scale - lse_val) * (gs - ct) * pc.scale;
+                        [[unroll]] for (uint d = 0u; d < HD_TILE; d++) dq[d] += ds * Ks[j][d];
+                    }
+                }
+            }
+            barrier();
+        }
+        if (valid_t) {
+            [[unroll]] for (uint d = 0u; d < HD_TILE; d++) {
+                if (d < pc.hd) dqkv[qo + d] = dq[d];
+            }
+        }
+    } else {
+        // General path for 32 < hd <= 128.
+        float ct = 0.0;
+        for (uint c0 = 0u; c0 < c_end; c0 += BC) {
+            float sc[BC];
+            float gs[BC];
+            for (uint j = 0u; j < BC; j++) { sc[j] = 0.0; gs[j] = 0.0; }
+
+            for (uint d0 = 0u; d0 < pc.hd; d0 += HD_TILE) {
+                for (uint idx = tid; idx < BC * HD_TILE; idx += BR) {
+                    uint j = idx >> 5u;
+                    uint d = idx & 31u;
+                    uint s = c0 + j;
+                    uint gd = d0 + d;
+                    if (s < pc.T && gd < pc.hd) {
+                        uint row = (first + s) * pc.ld;
+                        Ks[j][d] = qkv[row + kc + gd];
+                        Vs[j][d] = qkv[row + vc + gd];
+                    } else {
+                        Ks[j][d] = 0.0;
+                        Vs[j][d] = 0.0;
+                    }
+                }
+                barrier();
+
+                if (valid_t && c0 <= t) {
+                    uint d_lim = min(HD_TILE, pc.hd - d0);
+                    for (uint d = 0u; d < d_lim; d++) {
+                        q_reg[d] = qkv[qo + d0 + d];
+                        dy_reg[d] = dy[go + d0 + d];
+                    }
+                    for (uint j = 0u; j < BC; j++) {
+                        if (c0 + j <= t) {
+                            float ds_dot = 0.0;
+                            float gs_dot = 0.0;
+                            for (uint d = 0u; d < d_lim; d++) {
+                                ds_dot += q_reg[d] * Ks[j][d];
+                                gs_dot += dy_reg[d] * Vs[j][d];
+                            }
+                            sc[j] += ds_dot;
+                            gs[j] += gs_dot;
+                        }
+                    }
+                }
+                barrier();
+            }
+
+            if (valid_t && c0 <= t) {
+                for (uint j = 0u; j < BC; j++) {
+                    if (c0 + j <= t) ct += exp(sc[j] * pc.scale - lse_val) * gs[j];
+                }
+            }
+        }
+        if (valid_t) c[m * pc.H + h] = ct;
+
+        for (uint kd0 = 0u; kd0 < pc.hd; kd0 += HD_TILE) {
+            uint kd_lim = min(HD_TILE, pc.hd - kd0);
+            for (uint d = 0u; d < HD_TILE; d++) dq[d] = 0.0;
+
+            for (uint c0 = 0u; c0 < c_end; c0 += BC) {
+                float sc[BC];
+                float gs[BC];
+                for (uint j = 0u; j < BC; j++) { sc[j] = 0.0; gs[j] = 0.0; }
+
+                for (uint d0 = 0u; d0 < pc.hd; d0 += HD_TILE) {
+                    for (uint idx = tid; idx < BC * HD_TILE; idx += BR) {
+                        uint j = idx >> 5u;
+                        uint d = idx & 31u;
+                        uint s = c0 + j;
+                        uint gd = d0 + d;
+                        if (s < pc.T && gd < pc.hd) {
+                            uint row = (first + s) * pc.ld;
+                            Ks[j][d] = qkv[row + kc + gd];
+                            Vs[j][d] = qkv[row + vc + gd];
+                        } else {
+                            Ks[j][d] = 0.0;
+                            Vs[j][d] = 0.0;
+                        }
+                    }
+                    barrier();
+
+                    if (valid_t && c0 <= t) {
+                        uint d_lim = min(HD_TILE, pc.hd - d0);
+                        for (uint d = 0u; d < d_lim; d++) {
+                            q_reg[d] = qkv[qo + d0 + d];
+                            dy_reg[d] = dy[go + d0 + d];
+                        }
+                        for (uint j = 0u; j < BC; j++) {
+                            if (c0 + j <= t) {
+                                float ds_dot = 0.0;
+                                float gs_dot = 0.0;
+                                for (uint d = 0u; d < d_lim; d++) {
+                                    ds_dot += q_reg[d] * Ks[j][d];
+                                    gs_dot += dy_reg[d] * Vs[j][d];
+                                }
+                                sc[j] += ds_dot;
+                                gs[j] += gs_dot;
+                            }
+                        }
+                    }
+                    barrier();
+                }
+
+                // Load K tile for kd0 to accumulate dq.
+                for (uint idx = tid; idx < BC * HD_TILE; idx += BR) {
+                    uint j = idx >> 5u;
+                    uint d = idx & 31u;
+                    uint s = c0 + j;
+                    uint gd = kd0 + d;
+                    if (s < pc.T && gd < pc.hd) {
+                        Ks[j][d] = qkv[(first + s) * pc.ld + kc + gd];
+                    } else {
+                        Ks[j][d] = 0.0;
+                    }
+                }
+                barrier();
+
+                if (valid_t && c0 <= t) {
+                    for (uint j = 0u; j < BC; j++) {
+                        if (c0 + j <= t) {
+                            float ds = exp(sc[j] * pc.scale - lse_val) * (gs[j] - ct) * pc.scale;
+                            for (uint d = 0u; d < kd_lim; d++) dq[d] += ds * Ks[j][d];
+                        }
+                    }
+                }
+                barrier();
+            }
+
+            if (valid_t) {
+                for (uint d = 0u; d < kd_lim; d++) dqkv[qo + kd0 + d] = dq[d];
+            }
+        }
+    }
+}
+#endif
+
+#ifdef BW_COL
+#define BC 32u
+#define BR 16u
+layout(local_size_x = 32) in;
+layout(std430, binding = 3) readonly buffer C { float c[]; };
+
+shared float Qs[BR][33];
+shared float dYs[BR][33];
+shared float LSEs[BR];
+shared float Cs[BR];
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint s0 = gl_WorkGroupID.x * BC;
+    uint b = gl_WorkGroupID.y;
+    uint s = s0 + tid;
+    bool valid_s = s < pc.T;
+    uint first = b * pc.T;
+    uint ms = first + s;
+    uint kc = pc.H * pc.hd;
+    uint vc = kc + pc.hd;
+    uint ko = ms * pc.ld + kc;
+    uint vo = ms * pc.ld + vc;
+
+    float k_reg[HD_TILE];
+    float v_reg[HD_TILE];
+    float dk[HD_TILE];
+    float dv[HD_TILE];
+
+    if (pc.hd <= HD_TILE) {
+        [[unroll]] for (uint d = 0u; d < HD_TILE; d++) {
+            k_reg[d] = (valid_s && d < pc.hd) ? qkv[ko + d] : 0.0;
+            v_reg[d] = (valid_s && d < pc.hd) ? qkv[vo + d] : 0.0;
+            dk[d] = 0.0;
+            dv[d] = 0.0;
+        }
+
+        for (uint h = 0u; h < pc.H; h++) {
+            for (uint t0 = s0; t0 < pc.T; t0 += BR) {
+                [[unroll]] for (uint idx = tid; idx < BR * HD_TILE; idx += BC) {
+                    uint j = idx >> 5u;
+                    uint d = idx & 31u;
+                    uint t = t0 + j;
+                    if (t < pc.T && d < pc.hd) {
+                        uint mt = first + t;
+                        Qs[j][d] = qkv[mt * pc.ld + h * pc.hd + d];
+                        dYs[j][d] = dy[mt * pc.ldy + h * pc.hd + d];
+                    } else {
+                        Qs[j][d] = 0.0;
+                        dYs[j][d] = 0.0;
+                    }
+                }
+                if (tid < BR) {
+                    uint t = t0 + tid;
+                    if (t < pc.T) {
+                        uint idx_h = (first + t) * pc.H + h;
+                        LSEs[tid] = lse[idx_h];
+                        Cs[tid] = c[idx_h];
+                    } else {
+                        LSEs[tid] = 0.0;
+                        Cs[tid] = 0.0;
+                    }
+                }
+                barrier();
+
+                if (valid_s) {
+                    [[unroll]] for (uint j = 0u; j < BR; j++) {
+                        uint t = t0 + j;
+                        if (t >= s && t < pc.T) {
+                            float sc = 0.0;
+                            float gs = 0.0;
+                            [[unroll]] for (uint d = 0u; d < HD_TILE; d++) {
+                                sc += Qs[j][d] * k_reg[d];
+                                gs += dYs[j][d] * v_reg[d];
+                            }
+                            float p = exp(sc * pc.scale - LSEs[j]);
+                            float ds = p * (gs - Cs[j]) * pc.scale;
+                            [[unroll]] for (uint d = 0u; d < HD_TILE; d++) {
+                                dk[d] += ds * Qs[j][d];
+                                dv[d] += p * dYs[j][d];
+                            }
+                        }
+                    }
+                }
+                barrier();
+            }
+        }
+
+        if (valid_s) {
+            [[unroll]] for (uint d = 0u; d < HD_TILE; d++) {
+                if (d < pc.hd) {
+                    dqkv[ko + d] = dk[d];
+                    dqkv[vo + d] = dv[d];
+                }
+            }
+        }
+    } else {
+        // General path for 32 < hd <= 128.
+        for (uint od0 = 0u; od0 < pc.hd; od0 += HD_TILE) {
+            uint od_lim = min(HD_TILE, pc.hd - od0);
+            for (uint d = 0u; d < HD_TILE; d++) {
+                dk[d] = 0.0;
+                dv[d] = 0.0;
+            }
+
+            for (uint h = 0u; h < pc.H; h++) {
+                for (uint t0 = s0; t0 < pc.T; t0 += BR) {
+                    if (tid < BR) {
+                        uint t = t0 + tid;
+                        if (t < pc.T) {
+                            uint idx_h = (first + t) * pc.H + h;
+                            LSEs[tid] = lse[idx_h];
+                            Cs[tid] = c[idx_h];
+                        } else {
+                            LSEs[tid] = 0.0;
+                            Cs[tid] = 0.0;
+                        }
+                    }
+                    float sc[BR];
+                    float gs[BR];
+                    for (uint j = 0u; j < BR; j++) { sc[j] = 0.0; gs[j] = 0.0; }
+
+                    for (uint d0 = 0u; d0 < pc.hd; d0 += HD_TILE) {
+                        for (uint idx = tid; idx < BR * HD_TILE; idx += BC) {
+                            uint j = idx >> 5u;
+                            uint d = idx & 31u;
+                            uint t = t0 + j;
+                            uint gd = d0 + d;
+                            if (t < pc.T && gd < pc.hd) {
+                                uint mt = first + t;
+                                Qs[j][d] = qkv[mt * pc.ld + h * pc.hd + gd];
+                                dYs[j][d] = dy[mt * pc.ldy + h * pc.hd + gd];
+                            } else {
+                                Qs[j][d] = 0.0;
+                                dYs[j][d] = 0.0;
+                            }
+                        }
+                        barrier();
+
+                        if (valid_s) {
+                            uint d_lim = min(HD_TILE, pc.hd - d0);
+                            for (uint d = 0u; d < d_lim; d++) {
+                                k_reg[d] = qkv[ko + d0 + d];
+                                v_reg[d] = qkv[vo + d0 + d];
+                            }
+                            for (uint j = 0u; j < BR; j++) {
+                                uint t = t0 + j;
+                                if (t >= s && t < pc.T) {
+                                    float sc_dot = 0.0;
+                                    float gs_dot = 0.0;
+                                    for (uint d = 0u; d < d_lim; d++) {
+                                        sc_dot += Qs[j][d] * k_reg[d];
+                                        gs_dot += dYs[j][d] * v_reg[d];
+                                    }
+                                    sc[j] += sc_dot;
+                                    gs[j] += gs_dot;
+                                }
+                            }
+                        }
+                        barrier();
+                    }
+
+                    // Load Q and dY tile for od0 to accumulate dk and dv.
+                    for (uint idx = tid; idx < BR * HD_TILE; idx += BC) {
+                        uint j = idx >> 5u;
+                        uint d = idx & 31u;
+                        uint t = t0 + j;
+                        uint gd = od0 + d;
+                        if (t < pc.T && gd < pc.hd) {
+                            uint mt = first + t;
+                            Qs[j][d] = qkv[mt * pc.ld + h * pc.hd + gd];
+                            dYs[j][d] = dy[mt * pc.ldy + h * pc.hd + gd];
+                        } else {
+                            Qs[j][d] = 0.0;
+                            dYs[j][d] = 0.0;
+                        }
+                    }
+                    barrier();
+
+                    if (valid_s) {
+                        for (uint j = 0u; j < BR; j++) {
+                            uint t = t0 + j;
+                            if (t >= s && t < pc.T) {
+                                float p = exp(sc[j] * pc.scale - LSEs[j]);
+                                float ds = p * (gs[j] - Cs[j]) * pc.scale;
+                                for (uint d = 0u; d < od_lim; d++) {
+                                    dk[d] += ds * Qs[j][d];
+                                    dv[d] += p * dYs[j][d];
+                                }
+                            }
+                        }
+                    }
+                    barrier();
+                }
+            }
+
+            if (valid_s) {
+                for (uint d = 0u; d < od_lim; d++) {
+                    dqkv[ko + od0 + d] = dk[d];
+                    dqkv[vo + od0 + d] = dv[d];
+                }
+            }
+        }
+    }
+}
+#endif

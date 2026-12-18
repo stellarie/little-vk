@@ -108,6 +108,20 @@ gemm_f16_b64x64_t4|gemm_fp.comp|6|32|BM=64 BN=64 TM=4 WF16=1
 gemm_f16_b64x64_t8|gemm_fp.comp|6|32|BM=64 BN=64 TM=8 WF16=1
 gemm_f16_b128x64_t8|gemm_fp.comp|6|32|BM=128 BN=64 TM=8 WF16=1
 gemm_f16_b64x128_t8|gemm_fp.comp|6|32|BM=64 BN=128 TM=8 WF16=1
+gemm_fp_f16_b16x64_t4|gemm_fp.comp|6|32|BM=16 BN=64 TM=4 FP16_IN=1
+gemm_fp_pkf16_b16x64_t4|gemm_fp.comp|6|32|BM=16 BN=64 TM=4 PK_F16=1
+gemm_fp_f16_b32x32_t4|gemm_fp.comp|6|32|BM=32 BN=32 TM=4 FP16_IN=1
+gemm_fp_pkf16_b32x32_t4|gemm_fp.comp|6|32|BM=32 BN=32 TM=4 PK_F16=1
+gemm_fp_f16_b32x64_t4|gemm_fp.comp|6|32|BM=32 BN=64 TM=4 FP16_IN=1
+gemm_fp_pkf16_b32x64_t4|gemm_fp.comp|6|32|BM=32 BN=64 TM=4 PK_F16=1
+gemm_fp_f16_b64x64_t4|gemm_fp.comp|6|32|BM=64 BN=64 TM=4 FP16_IN=1
+gemm_fp_pkf16_b64x64_t4|gemm_fp.comp|6|32|BM=64 BN=64 TM=4 PK_F16=1
+gemm_fp_f16_b64x64_t8|gemm_fp.comp|6|32|BM=64 BN=64 TM=8 FP16_IN=1
+gemm_fp_pkf16_b64x64_t8|gemm_fp.comp|6|32|BM=64 BN=64 TM=8 PK_F16=1
+gemm_fp_f16_b128x64_t8|gemm_fp.comp|6|32|BM=128 BN=64 TM=8 FP16_IN=1
+gemm_fp_pkf16_b128x64_t8|gemm_fp.comp|6|32|BM=128 BN=64 TM=8 PK_F16=1
+gemm_fp_f16_b64x128_t8|gemm_fp.comp|6|32|BM=64 BN=128 TM=8 FP16_IN=1
+gemm_fp_pkf16_b64x128_t8|gemm_fp.comp|6|32|BM=64 BN=128 TM=8 PK_F16=1
 gemm_q8_b16x64_t4|gemm_q8.comp|8|32|BM=16 BN=64 TM=4
 gemm_q8_b32x32_t4|gemm_q8.comp|8|32|BM=32 BN=32 TM=4
 gemm_q8_b32x64_t4|gemm_q8.comp|8|32|BM=32 BN=64 TM=4
@@ -123,19 +137,68 @@ gemm_t2_b64x64_t8|gemm_t2.comp|9|32|BM=64 BN=64 TM=8
 gemm_t2_b128x64_t8|gemm_t2.comp|9|32|BM=128 BN=64 TM=8
 gemm_t2_b64x128_t8|gemm_t2.comp|9|32|BM=64 BN=128 TM=8
 gemm_bw_dx_b16x64_t4|gemm_bw.comp|3|32|BM=16 BN=64 TM=4 BW_DX=1
+gemm_bw_dx_f16_b16x64_t4|gemm_bw.comp|3|32|BM=16 BN=64 TM=4 BW_DX=1 FP16_IN=1
+gemm_bw_dx_pkf16_b16x64_t4|gemm_bw.comp|3|32|BM=16 BN=64 TM=4 BW_DX=1 PK_F16=1
 gemm_bw_dx_b32x32_t4|gemm_bw.comp|3|32|BM=32 BN=32 TM=4 BW_DX=1
+gemm_bw_dx_f16_b32x32_t4|gemm_bw.comp|3|32|BM=32 BN=32 TM=4 BW_DX=1 FP16_IN=1
+gemm_bw_dx_pkf16_b32x32_t4|gemm_bw.comp|3|32|BM=32 BN=32 TM=4 BW_DX=1 PK_F16=1
 gemm_bw_dx_b32x64_t4|gemm_bw.comp|3|32|BM=32 BN=64 TM=4 BW_DX=1
+gemm_bw_dx_f16_b32x64_t4|gemm_bw.comp|3|32|BM=32 BN=64 TM=4 BW_DX=1 FP16_IN=1
+gemm_bw_dx_pkf16_b32x64_t4|gemm_bw.comp|3|32|BM=32 BN=64 TM=4 BW_DX=1 PK_F16=1
 gemm_bw_dx_b64x64_t4|gemm_bw.comp|3|32|BM=64 BN=64 TM=4 BW_DX=1
+gemm_bw_dx_f16_b64x64_t4|gemm_bw.comp|3|32|BM=64 BN=64 TM=4 BW_DX=1 FP16_IN=1
+gemm_bw_dx_pkf16_b64x64_t4|gemm_bw.comp|3|32|BM=64 BN=64 TM=4 BW_DX=1 PK_F16=1
 gemm_bw_dx_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DX=1
+gemm_bw_dx_f16_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DX=1 FP16_IN=1
+gemm_bw_dx_pkf16_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DX=1 PK_F16=1
 gemm_bw_dx_b128x64_t8|gemm_bw.comp|3|32|BM=128 BN=64 TM=8 BW_DX=1
+gemm_bw_dx_f16_b128x64_t8|gemm_bw.comp|3|32|BM=128 BN=64 TM=8 BW_DX=1 FP16_IN=1
+gemm_bw_dx_pkf16_b128x64_t8|gemm_bw.comp|3|32|BM=128 BN=64 TM=8 BW_DX=1 PK_F16=1
 gemm_bw_dx_b64x128_t8|gemm_bw.comp|3|32|BM=64 BN=128 TM=8 BW_DX=1
+gemm_bw_dx_f16_b64x128_t8|gemm_bw.comp|3|32|BM=64 BN=128 TM=8 BW_DX=1 FP16_IN=1
+gemm_bw_dx_pkf16_b64x128_t8|gemm_bw.comp|3|32|BM=64 BN=128 TM=8 BW_DX=1 PK_F16=1
 gemm_bw_dw_b16x64_t4|gemm_bw.comp|3|32|BM=16 BN=64 TM=4 BW_DW=1
+gemm_bw_dw_f16_b16x64_t4|gemm_bw.comp|3|32|BM=16 BN=64 TM=4 BW_DW=1 FP16_IN=1
+gemm_bw_dw_pkf16_b16x64_t4|gemm_bw.comp|3|32|BM=16 BN=64 TM=4 BW_DW=1 PK_F16=1
 gemm_bw_dw_b32x32_t4|gemm_bw.comp|3|32|BM=32 BN=32 TM=4 BW_DW=1
+gemm_bw_dw_f16_b32x32_t4|gemm_bw.comp|3|32|BM=32 BN=32 TM=4 BW_DW=1 FP16_IN=1
+gemm_bw_dw_pkf16_b32x32_t4|gemm_bw.comp|3|32|BM=32 BN=32 TM=4 BW_DW=1 PK_F16=1
 gemm_bw_dw_b32x64_t4|gemm_bw.comp|3|32|BM=32 BN=64 TM=4 BW_DW=1
+gemm_bw_dw_f16_b32x64_t4|gemm_bw.comp|3|32|BM=32 BN=64 TM=4 BW_DW=1 FP16_IN=1
+gemm_bw_dw_pkf16_b32x64_t4|gemm_bw.comp|3|32|BM=32 BN=64 TM=4 BW_DW=1 PK_F16=1
 gemm_bw_dw_b64x64_t4|gemm_bw.comp|3|32|BM=64 BN=64 TM=4 BW_DW=1
+gemm_bw_dw_f16_b64x64_t4|gemm_bw.comp|3|32|BM=64 BN=64 TM=4 BW_DW=1 FP16_IN=1
+gemm_bw_dw_pkf16_b64x64_t4|gemm_bw.comp|3|32|BM=64 BN=64 TM=4 BW_DW=1 PK_F16=1
 gemm_bw_dw_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DW=1
+gemm_bw_dw_f16_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DW=1 FP16_IN=1
+gemm_bw_dw_pkf16_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DW=1 PK_F16=1
 gemm_bw_dw_b128x64_t8|gemm_bw.comp|3|32|BM=128 BN=64 TM=8 BW_DW=1
+gemm_bw_dw_f16_b128x64_t8|gemm_bw.comp|3|32|BM=128 BN=64 TM=8 BW_DW=1 FP16_IN=1
+gemm_bw_dw_pkf16_b128x64_t8|gemm_bw.comp|3|32|BM=128 BN=64 TM=8 BW_DW=1 PK_F16=1
 gemm_bw_dw_b64x128_t8|gemm_bw.comp|3|32|BM=64 BN=128 TM=8 BW_DW=1
+gemm_bw_dw_f16_b64x128_t8|gemm_bw.comp|3|32|BM=64 BN=128 TM=8 BW_DW=1 FP16_IN=1
+gemm_bw_dw_pkf16_b64x128_t8|gemm_bw.comp|3|32|BM=64 BN=128 TM=8 BW_DW=1 PK_F16=1
+gemm_bw_dw_accum_b16x64_t4|gemm_bw.comp|3|32|BM=16 BN=64 TM=4 BW_DW=1 ACCUM=1
+gemm_bw_dw_accum_f16_b16x64_t4|gemm_bw.comp|3|32|BM=16 BN=64 TM=4 BW_DW=1 ACCUM=1 FP16_IN=1
+gemm_bw_dw_accum_pkf16_b16x64_t4|gemm_bw.comp|3|32|BM=16 BN=64 TM=4 BW_DW=1 ACCUM=1 PK_F16=1
+gemm_bw_dw_accum_b32x32_t4|gemm_bw.comp|3|32|BM=32 BN=32 TM=4 BW_DW=1 ACCUM=1
+gemm_bw_dw_accum_f16_b32x32_t4|gemm_bw.comp|3|32|BM=32 BN=32 TM=4 BW_DW=1 ACCUM=1 FP16_IN=1
+gemm_bw_dw_accum_pkf16_b32x32_t4|gemm_bw.comp|3|32|BM=32 BN=32 TM=4 BW_DW=1 ACCUM=1 PK_F16=1
+gemm_bw_dw_accum_b32x64_t4|gemm_bw.comp|3|32|BM=32 BN=64 TM=4 BW_DW=1 ACCUM=1
+gemm_bw_dw_accum_f16_b32x64_t4|gemm_bw.comp|3|32|BM=32 BN=64 TM=4 BW_DW=1 ACCUM=1 FP16_IN=1
+gemm_bw_dw_accum_pkf16_b32x64_t4|gemm_bw.comp|3|32|BM=32 BN=64 TM=4 BW_DW=1 ACCUM=1 PK_F16=1
+gemm_bw_dw_accum_b64x64_t4|gemm_bw.comp|3|32|BM=64 BN=64 TM=4 BW_DW=1 ACCUM=1
+gemm_bw_dw_accum_f16_b64x64_t4|gemm_bw.comp|3|32|BM=64 BN=64 TM=4 BW_DW=1 ACCUM=1 FP16_IN=1
+gemm_bw_dw_accum_pkf16_b64x64_t4|gemm_bw.comp|3|32|BM=64 BN=64 TM=4 BW_DW=1 ACCUM=1 PK_F16=1
+gemm_bw_dw_accum_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DW=1 ACCUM=1
+gemm_bw_dw_accum_f16_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DW=1 ACCUM=1 FP16_IN=1
+gemm_bw_dw_accum_pkf16_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DW=1 ACCUM=1 PK_F16=1
+gemm_bw_dw_accum_b128x64_t8|gemm_bw.comp|3|32|BM=128 BN=64 TM=8 BW_DW=1 ACCUM=1
+gemm_bw_dw_accum_f16_b128x64_t8|gemm_bw.comp|3|32|BM=128 BN=64 TM=8 BW_DW=1 ACCUM=1 FP16_IN=1
+gemm_bw_dw_accum_pkf16_b128x64_t8|gemm_bw.comp|3|32|BM=128 BN=64 TM=8 BW_DW=1 ACCUM=1 PK_F16=1
+gemm_bw_dw_accum_b64x128_t8|gemm_bw.comp|3|32|BM=64 BN=128 TM=8 BW_DW=1 ACCUM=1
+gemm_bw_dw_accum_f16_b64x128_t8|gemm_bw.comp|3|32|BM=64 BN=128 TM=8 BW_DW=1 ACCUM=1 FP16_IN=1
+gemm_bw_dw_accum_pkf16_b64x128_t8|gemm_bw.comp|3|32|BM=64 BN=128 TM=8 BW_DW=1 ACCUM=1 PK_F16=1
 moe_g1_f32_b16x64_t4|gemm_fp.comp|6|32|BM=16 BN=64 TM=4 GROUPED=1 AGATHER=1 
 moe_g2_f32_b16x64_t4|gemm_fp.comp|6|32|BM=16 BN=64 TM=4 GROUPED=1 ASWIGLU=1 EPI_RW=1 
 moe_g1_f32_b32x64_t4|gemm_fp.comp|6|32|BM=32 BN=64 TM=4 GROUPED=1 AGATHER=1 
@@ -254,8 +317,39 @@ quant_rows_swiglu|quant_rows.comp|5|16|SWIGLU=1
 moe_combine|moe_combine.comp|4|20|
 moe_combine_shared|moe_combine.comp|4|20|HAS_SHARED=1
 act_swiglu|act_swiglu.comp|2|20|
+act_swiglu_f16|act_swiglu.comp|2|20|FP16_IO=1
 rmsnorm|rmsnorm.comp|6|16|
 rmsnorm_q|rmsnorm.comp|6|16|QUANT=1
+rmsnorm_res|rmsnorm.comp|4|16|RES_ADD=1
 attn_decode|attn_decode.comp|4|16|
 embed_gather|embed_gather.comp|3|8|
 argmax|argmax.comp|2|4|
+axpy|axpy.comp|2|8|
+scale|axpy.comp|1|8|SCALE=1
+embed_rows|embed_gather.comp|3|12|ROWS=1
+embed_scatter|embed_scatter.comp|4|12|
+rmsnorm_bw_dx|rmsnorm_bw.comp|5|8|DX=1
+rmsnorm_bw_dg|rmsnorm_bw.comp|4|8|DG=1
+rope|rope.comp|3|16|
+rope_inv|rope.comp|3|16|INV=1
+attn_fwd|attn_train.comp|3|28|FWD=1
+attn_bw_row|attn_train.comp|5|28|BW_ROW=1
+attn_bw_col|attn_train.comp|5|28|BW_COL=1
+attn_softmax|attn_rows.comp|1|24|SOFTMAX=1
+attn_softmax_bw|attn_rows.comp|2|24|SOFTMAX_BW=1
+copy_cols|attn_rows.comp|2|12|COPY=1
+act_swiglu_bw|act_swiglu_bw.comp|3|12|
+act_swiglu_bw_f16|act_swiglu_bw.comp|3|12|FP16_IO=1
+softmax_ce|softmax_ce.comp|3|16|
+softmax_ce_f16|softmax_ce.comp|3|16|FP16_IO=1
+gemm_fp_pkf16_f16out_b64x64_t8|gemm_fp.comp|6|32|BM=64 BN=64 TM=8 PK_F16=1 FP16_OUT=1
+gemm_fp_pkf16_f16a_b64x64_t8|gemm_fp.comp|6|32|BM=64 BN=64 TM=8 PK_F16=1 FP16_A=1
+gemm_bw_dx_pkf16_f16dy_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DX=1 PK_F16=1 FP16_DY=1
+gemm_bw_dx_pkf16_f16out_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DX=1 PK_F16=1 FP16_OUT=1
+gemm_bw_dw_pkf16_f16dy_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DW=1 PK_F16=1 FP16_DY=1
+gemm_bw_dw_accum_pkf16_f16dy_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DW=1 ACCUM=1 PK_F16=1 FP16_DY=1
+gemm_bw_dw_pkf16_f16b_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DW=1 PK_F16=1 FP16_B=1
+gemm_bw_dw_accum_pkf16_f16b_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DW=1 ACCUM=1 PK_F16=1 FP16_B=1
+sumsq|sumsq.comp|2|4|
+adamw|adamw.comp|4|40|
+f32_to_f16|f32_to_f16.comp|2|4|

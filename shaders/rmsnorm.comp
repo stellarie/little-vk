@@ -4,17 +4,24 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 layout(local_size_x = 64) in;
+#ifdef RES_ADD
+layout(std430, binding = 0) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 1) buffer Res { vec4 res[]; };
+layout(std430, binding = 2) readonly buffer G { vec4 g[]; };
+layout(std430, binding = 3) buffer O { vec4 o[]; };
+#else
 layout(std430, binding = 0) readonly buffer X { vec4 x[]; };
 layout(std430, binding = 1) readonly buffer G { vec4 g[]; };
 layout(std430, binding = 2) buffer O { vec4 o[]; };
 layout(std430, binding = 3) buffer Xq { int xq[]; };
 layout(std430, binding = 4) buffer Xs { float xs[]; };
 layout(std430, binding = 5) buffer Xsum { int xsum[]; };
+#endif
 // kq = K / 4, kpq = padded K / 4 (output row pitch in vec4 or int).
 layout(push_constant) uniform P { uint kq; float eps; uint kpq; uint pad; } pc;
 
-shared float sh[2];
-shared float sh2[2];
+shared float sh[64];
+shared float sh2[64];
 
 void main()
 {
@@ -25,7 +32,12 @@ void main()
     for (uint j = 0u; j < iters; j++) {
         uint q = t + j * 64u;
         if (q < pc.kq) {
+#ifdef RES_ADD
+            vec4 v = x[r * pc.kq + q] + res[r * pc.kq + q];
+            res[r * pc.kq + q] = v;
+#else
             vec4 v = x[r * pc.kq + q];
+#endif
             ss += dot(v, v);
         }
     }
@@ -38,7 +50,13 @@ void main()
 #ifndef QUANT
     for (uint j = 0u; j < iters; j++) {
         uint q = t + j * 64u;
-        if (q < pc.kq) o[r * pc.kpq + q] = x[r * pc.kq + q] * scale * g[q];
+        if (q < pc.kq) {
+#ifdef RES_ADD
+            o[r * pc.kpq + q] = res[r * pc.kq + q] * scale * g[q];
+#else
+            o[r * pc.kpq + q] = x[r * pc.kq + q] * scale * g[q];
+#endif
+        }
     }
 #else
     float mx = 0.0;

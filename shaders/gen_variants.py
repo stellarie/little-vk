@@ -48,14 +48,28 @@ for fmt in ("f32", "f16"):
     wd = "WF16=1" if fmt == "f16" else ""
     for bm, bn, tm in TILES:
         add(f"gemm_{fmt}_b{bm}x{bn}_t{tm}", "gemm_fp.comp", 6, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}", wd)
+for bm, bn, tm in TILES:
+    add(f"gemm_fp_f16_b{bm}x{bn}_t{tm}", "gemm_fp.comp", 6, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}", "FP16_IN=1")
+    add(f"gemm_fp_pkf16_b{bm}x{bn}_t{tm}", "gemm_fp.comp", 6, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}", "PK_F16=1")
 for fmt, src, nb in (("q8", "gemm_q8.comp", 8), ("t2", "gemm_t2.comp", 9)):
     for bm, bn, tm in TILES:
         add(f"gemm_{fmt}_b{bm}x{bn}_t{tm}", src, nb, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}")
-# Linear backward, f32: dX = dY W and dW = dY^T X.
+# Linear backward, f32, fp16, and packed-f16 inputs: dX = dY W and dW = dY^T X.
 for mode in ("dx", "dw"):
     for bm, bn, tm in TILES:
         add(f"gemm_bw_{mode}_b{bm}x{bn}_t{tm}", "gemm_bw.comp", 3, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}",
             f"BW_{mode.upper()}=1")
+        add(f"gemm_bw_{mode}_f16_b{bm}x{bn}_t{tm}", "gemm_bw.comp", 3, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}",
+            f"BW_{mode.upper()}=1", "FP16_IN=1")
+        add(f"gemm_bw_{mode}_pkf16_b{bm}x{bn}_t{tm}", "gemm_bw.comp", 3, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}",
+            f"BW_{mode.upper()}=1", "PK_F16=1")
+for bm, bn, tm in TILES:
+    add(f"gemm_bw_dw_accum_b{bm}x{bn}_t{tm}", "gemm_bw.comp", 3, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}",
+        "BW_DW=1", "ACCUM=1")
+    add(f"gemm_bw_dw_accum_f16_b{bm}x{bn}_t{tm}", "gemm_bw.comp", 3, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}",
+        "BW_DW=1", "ACCUM=1", "FP16_IN=1")
+    add(f"gemm_bw_dw_accum_pkf16_b{bm}x{bn}_t{tm}", "gemm_bw.comp", 3, 32, f"BM={bm}", f"BN={bn}", f"TM={tm}",
+        "BW_DW=1", "ACCUM=1", "PK_F16=1")
 
 # Segmented (grouped) GEMM for MoE. g1: gather + up/gate GEMM. g2: swiglu input + down GEMM + gate weight.
 MOE_TILES = [(16, 64, 4), (32, 64, 4), (64, 64, 4), (64, 64, 8)]
@@ -97,11 +111,44 @@ add("quant_rows_swiglu", "quant_rows.comp", 5, 16, "SWIGLU=1")
 add("moe_combine", "moe_combine.comp", 4, 20)
 add("moe_combine_shared", "moe_combine.comp", 4, 20, "HAS_SHARED=1")
 add("act_swiglu", "act_swiglu.comp", 2, 20)
+add("act_swiglu_f16", "act_swiglu.comp", 2, 20, "FP16_IO=1")
 add("rmsnorm", "rmsnorm.comp", 6, 16)
 add("rmsnorm_q", "rmsnorm.comp", 6, 16, "QUANT=1")
+add("rmsnorm_res", "rmsnorm.comp", 4, 16, "RES_ADD=1")
 add("attn_decode", "attn_decode.comp", 4, 16)
 add("embed_gather", "embed_gather.comp", 3, 8)
 add("argmax", "argmax.comp", 2, 4)
+
+# Training ops (python/little_vk/trainops.py).
+add("axpy", "axpy.comp", 2, 8)
+add("scale", "axpy.comp", 1, 8, "SCALE=1")
+add("embed_rows", "embed_gather.comp", 3, 12, "ROWS=1")
+add("embed_scatter", "embed_scatter.comp", 4, 12)
+add("rmsnorm_bw_dx", "rmsnorm_bw.comp", 5, 8, "DX=1")
+add("rmsnorm_bw_dg", "rmsnorm_bw.comp", 4, 8, "DG=1")
+add("rope", "rope.comp", 3, 16)
+add("rope_inv", "rope.comp", 3, 16, "INV=1")
+add("attn_fwd", "attn_train.comp", 3, 28, "FWD=1")
+add("attn_bw_row", "attn_train.comp", 5, 28, "BW_ROW=1")
+add("attn_bw_col", "attn_train.comp", 5, 28, "BW_COL=1")
+add("attn_softmax", "attn_rows.comp", 1, 24, "SOFTMAX=1")
+add("attn_softmax_bw", "attn_rows.comp", 2, 24, "SOFTMAX_BW=1")
+add("copy_cols", "attn_rows.comp", 2, 12, "COPY=1")
+add("act_swiglu_bw", "act_swiglu_bw.comp", 3, 12)
+add("act_swiglu_bw_f16", "act_swiglu_bw.comp", 3, 12, "FP16_IO=1")
+add("softmax_ce", "softmax_ce.comp", 3, 16)
+add("softmax_ce_f16", "softmax_ce.comp", 3, 16, "FP16_IO=1")
+add("gemm_fp_pkf16_f16out_b64x64_t8", "gemm_fp.comp", 6, 32, "BM=64", "BN=64", "TM=8", "PK_F16=1", "FP16_OUT=1")
+add("gemm_fp_pkf16_f16a_b64x64_t8", "gemm_fp.comp", 6, 32, "BM=64", "BN=64", "TM=8", "PK_F16=1", "FP16_A=1")
+add("gemm_bw_dx_pkf16_f16dy_b64x64_t8", "gemm_bw.comp", 3, 32, "BM=64", "BN=64", "TM=8", "BW_DX=1", "PK_F16=1", "FP16_DY=1")
+add("gemm_bw_dx_pkf16_f16out_b64x64_t8", "gemm_bw.comp", 3, 32, "BM=64", "BN=64", "TM=8", "BW_DX=1", "PK_F16=1", "FP16_OUT=1")
+add("gemm_bw_dw_pkf16_f16dy_b64x64_t8", "gemm_bw.comp", 3, 32, "BM=64", "BN=64", "TM=8", "BW_DW=1", "PK_F16=1", "FP16_DY=1")
+add("gemm_bw_dw_accum_pkf16_f16dy_b64x64_t8", "gemm_bw.comp", 3, 32, "BM=64", "BN=64", "TM=8", "BW_DW=1", "ACCUM=1", "PK_F16=1", "FP16_DY=1")
+add("gemm_bw_dw_pkf16_f16b_b64x64_t8", "gemm_bw.comp", 3, 32, "BM=64", "BN=64", "TM=8", "BW_DW=1", "PK_F16=1", "FP16_B=1")
+add("gemm_bw_dw_accum_pkf16_f16b_b64x64_t8", "gemm_bw.comp", 3, 32, "BM=64", "BN=64", "TM=8", "BW_DW=1", "ACCUM=1", "PK_F16=1", "FP16_B=1")
+add("sumsq", "sumsq.comp", 2, 4)
+add("adamw", "adamw.comp", 4, 40)
+add("f32_to_f16", "f32_to_f16.comp", 2, 4)
 
 out = Path(__file__).with_name("variants.txt")
 out.write_text("\n".join(lines) + "\n")

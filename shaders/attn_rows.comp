@@ -1,0 +1,87 @@
+#version 450
+// Row passes of causal attention built from GEMMs, scale = 1/sqrt(hd).
+// The scores of one layer are a stacked matrix of M * H rows and T columns with row pitch ldp.
+// Row r = m * H + head belongs to token m = b * T + t and sees keys s <= t.
+// A row stops at the end of its block of blk tokens, end = min(T, (t / blk + 1) * blk), because the
+// products of a block read keys only up to there. Columns from end on are not read or written.
+// SOFTMAX: in place, s becomes p = softmax(scale * s) over s <= t and 0 for t < s < end. Buffer: s.
+// SOFTMAX_BW: with g = dy.v, g becomes dS = scale * p (g - c), c = sum_s p g, and 0 for t < s < end.
+//     Buffers: p, g.
+// COPY: dst[m, k] = src[m, k] for k < K, one row per workgroup row. Buffers: src, dst.
+// A softmax workgroup takes ROWS consecutive rows and one subgroup takes a row, so the reductions
+// need no shared memory. The grid is x * y workgroups, workgroup = y * gridDim.x + x.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+
+#ifdef COPY
+layout(std430, binding = 0) readonly buffer Src { float src[]; };
+layout(std430, binding = 1) buffer Dst { float dst[]; };
+layout(push_constant) uniform P { uint K; uint lds; uint ldd; } pc;
+
+void main()
+{
+    uint k = gl_GlobalInvocationID.x;
+    uint m = gl_WorkGroupID.y;
+    if (k < pc.K) dst[m * pc.ldd + k] = src[m * pc.lds + k];
+}
+#else
+#define ROWS 8u
+layout(push_constant) uniform P { uint M; uint T; uint H; uint ldp; uint blk; float scale; } pc;
+
+// The row's block end. A row of token t sees n = t + 1 keys.
+uint block_end(uint t)
+{
+    return min(pc.T, (t / pc.blk + 1u) * pc.blk);
+}
+#endif
+
+#ifdef SOFTMAX
+layout(std430, binding = 0) buffer S { float s[]; };
+
+void main()
+{
+    uint stride = gl_WorkGroupSize.x / gl_NumSubgroups;
+    uint lane = gl_SubgroupInvocationID;
+    uint first = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * ROWS;
+    for (uint r = gl_SubgroupID; r < ROWS; r += gl_NumSubgroups) {
+        uint row = first + r;
+        if (row >= pc.M * pc.H) return;
+        uint n = (row / pc.H) % pc.T + 1u;
+        uint end = block_end(n - 1u);
+        uint base = row * pc.ldp;
+        float mx = -3.0e38;
+        for (uint v = lane; v < n; v += stride) mx = max(mx, s[base + v] * pc.scale);
+        mx = subgroupMax(mx);
+        float sum = 0.0;
+        for (uint v = lane; v < n; v += stride) sum += exp(s[base + v] * pc.scale - mx);
+        float inv = 1.0 / subgroupAdd(sum);
+        for (uint v = lane; v < end; v += stride)
+            s[base + v] = v < n ? exp(s[base + v] * pc.scale - mx) * inv : 0.0;
+    }
+}
+#endif
+
+#ifdef SOFTMAX_BW
+layout(std430, binding = 0) readonly buffer Pr { float p[]; };
+layout(std430, binding = 1) buffer G { float g[]; };
+
+void main()
+{
+    uint stride = gl_WorkGroupSize.x / gl_NumSubgroups;
+    uint lane = gl_SubgroupInvocationID;
+    uint first = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * ROWS;
+    for (uint r = gl_SubgroupID; r < ROWS; r += gl_NumSubgroups) {
+        uint row = first + r;
+        if (row >= pc.M * pc.H) return;
+        uint n = (row / pc.H) % pc.T + 1u;
+        uint end = block_end(n - 1u);
+        uint base = row * pc.ldp;
+        float c = 0.0;
+        for (uint v = lane; v < n; v += stride) c += p[base + v] * g[base + v];
+        c = subgroupAdd(c);
+        for (uint v = lane; v < end; v += stride)
+            g[base + v] = v < n ? pc.scale * p[base + v] * (g[base + v] - c) : 0.0;
+    }
+}
+#endif

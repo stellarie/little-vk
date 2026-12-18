@@ -22,7 +22,7 @@ layout(push_constant) uniform P {
     uint up_off;  // SWIGLU: column offset of the up half
 } pc;
 
-shared float sh[8];
+shared float sh[256];
 
 vec4 load4(uint row, uint k)
 {

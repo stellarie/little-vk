@@ -20,7 +20,11 @@
 #define TM 4
 #endif
 #ifndef BK
+#ifdef PK_F16
+#define BK 32
+#else
 #define BK 16
+#endif
 #endif
 #define TN 4
 #define NT ((BM / TM) * (BN / TN))
@@ -28,13 +32,21 @@
 
 layout(local_size_x = NT) in;
 
-#ifdef WF16
+#if defined(WF16) || defined(FP16_IN)
 layout(std430, binding = 0) readonly buffer W { f16vec4 w[]; };
 #else
 layout(std430, binding = 0) readonly buffer W { vec4 w[]; };
 #endif
+#if defined(FP16_IN) || defined(FP16_A)
+layout(std430, binding = 1) readonly buffer A { f16vec4 a[]; };
+#else
 layout(std430, binding = 1) readonly buffer A { vec4 a[]; };
+#endif
+#ifdef FP16_OUT
+layout(std430, binding = 2) buffer Y { float16_t y[]; };
+#else
 layout(std430, binding = 2) buffer Y { float y[]; };
+#endif
 layout(std430, binding = 3) readonly buffer Rm { int rowmap[]; };
 layout(std430, binding = 4) readonly buffer Tl { ivec4 tiles[]; };
 layout(std430, binding = 5) readonly buffer Rw { float rw[]; };
@@ -46,12 +58,17 @@ layout(push_constant) uniform P {
     uint lda4;     // row pitch of A in vec4
     uint ldk4;     // row pitch of W in vec4
     uint ldy;      // row pitch of Y in floats
-    uint wstride4; // GROUPED: W stride per expert in vec4
+    uint wstride4; // GROUPED: W stride per expert in vec4; PK_F16 (ungrouped): K / 4
     uint up_off4;  // ASWIGLU: offset of the up half in vec4
 } pc;
 
-shared vec4 As[BK][BM / 4];
-shared vec4 Bs[BK][BN / 4];
+#if defined(FP16_IN) || defined(PK_F16)
+shared f16vec4 As[BK][BM / 4 + 1];
+shared f16vec4 Bs[BK][BN / 4 + 1];
+#else
+shared vec4 As[BK][BM / 4 + 1];
+shared vec4 Bs[BK][BN / 4 + 1];
+#endif
 
 void main()
 {
@@ -78,11 +95,55 @@ void main()
     for (uint ks = 0u; ks < pc.kloop; ks++) {
         uint k4 = ks * uint(BK / 4);
         // A tile, stored k-major so the inner loop reads TM contiguous rows.
+#if defined(FP16_IN) || defined(PK_F16)
+        for (uint i = tid; i < uint(BM * BK / 4); i += uint(NT)) {
+            uint m = i / uint(BK / 4);
+            uint kq = i % uint(BK / 4);
+            f16vec4 v = f16vec4(0.0);
+#ifdef PK_F16
+            if (m < nrows && k4 + kq < pc.wstride4) {
+#else
+            if (m < nrows && k4 + kq < pc.lda4) {
+#endif
+                uint gr = row0 + m;
+#ifdef AGATHER
+                uint ar = uint(rowmap[gr]);
+#else
+                uint ar = gr;
+#endif
+#ifdef ASWIGLU
+                vec4 g = vec4(a[ar * pc.lda4 + k4 + kq]);
+                vec4 u = vec4(a[ar * pc.lda4 + pc.up_off4 + k4 + kq]);
+                v = f16vec4(vec4(silu(g.x), silu(g.y), silu(g.z), silu(g.w)) * u);
+#else
+                v = f16vec4(a[ar * pc.lda4 + k4 + kq]);
+#endif
+            }
+            As[kq * 4u + 0u][m >> 2][m & 3u] = v.x;
+            As[kq * 4u + 1u][m >> 2][m & 3u] = v.y;
+            As[kq * 4u + 2u][m >> 2][m & 3u] = v.z;
+            As[kq * 4u + 3u][m >> 2][m & 3u] = v.w;
+        }
+        for (uint i = tid; i < uint(BN * BK / 4); i += uint(NT)) {
+            uint n = i / uint(BK / 4);
+            uint kq = i % uint(BK / 4);
+            f16vec4 v = f16vec4(0.0);
+#ifdef PK_F16
+            if (n0 + n < pc.N && k4 + kq < pc.wstride4) v = f16vec4(w[wbase4 + (n0 + n) * pc.ldk4 + k4 + kq]);
+#else
+            if (n0 + n < pc.N && k4 + kq < pc.ldk4) v = f16vec4(w[wbase4 + (n0 + n) * pc.ldk4 + k4 + kq]);
+#endif
+            Bs[kq * 4u + 0u][n >> 2][n & 3u] = v.x;
+            Bs[kq * 4u + 1u][n >> 2][n & 3u] = v.y;
+            Bs[kq * 4u + 2u][n >> 2][n & 3u] = v.z;
+            Bs[kq * 4u + 3u][n >> 2][n & 3u] = v.w;
+        }
+#else
         for (uint i = tid; i < uint(BM * BK / 4); i += uint(NT)) {
             uint m = i / uint(BK / 4);
             uint kq = i % uint(BK / 4);
             vec4 v = vec4(0.0);
-            if (m < nrows) {
+            if (m < nrows && k4 + kq < pc.lda4) {
                 uint gr = row0 + m;
 #ifdef AGATHER
                 uint ar = uint(rowmap[gr]);
@@ -112,17 +173,45 @@ void main()
             Bs[kq * 4u + 2u][n >> 2][n & 3u] = v.z;
             Bs[kq * 4u + 3u][n >> 2][n & 3u] = v.w;
         }
+#endif
         barrier();
+#ifdef PK_F16
+        f16vec2 tacc[TM][2];
+        [[unroll]] for (int i = 0; i < TM; i++) {
+            tacc[i][0] = f16vec2(float16_t(0.0));
+            tacc[i][1] = f16vec2(float16_t(0.0));
+        }
         [[unroll]] for (uint kk = 0u; kk < uint(BK); kk++) {
-            vec4 bv = Bs[kk][tx];
+            f16vec4 bv = Bs[kk][tx];
+            f16vec2 bv0 = bv.xy;
+            f16vec2 bv1 = bv.zw;
             [[unroll]] for (int q = 0; q < TM4; q++) {
-                vec4 av = As[kk][ty * uint(TM4) + uint(q)];
+                f16vec4 av = As[kk][ty * uint(TM4) + uint(q)];
+                tacc[q * 4 + 0][0] = fma(f16vec2(av.x), bv0, tacc[q * 4 + 0][0]);
+                tacc[q * 4 + 0][1] = fma(f16vec2(av.x), bv1, tacc[q * 4 + 0][1]);
+                tacc[q * 4 + 1][0] = fma(f16vec2(av.y), bv0, tacc[q * 4 + 1][0]);
+                tacc[q * 4 + 1][1] = fma(f16vec2(av.y), bv1, tacc[q * 4 + 1][1]);
+                tacc[q * 4 + 2][0] = fma(f16vec2(av.z), bv0, tacc[q * 4 + 2][0]);
+                tacc[q * 4 + 2][1] = fma(f16vec2(av.z), bv1, tacc[q * 4 + 2][1]);
+                tacc[q * 4 + 3][0] = fma(f16vec2(av.w), bv0, tacc[q * 4 + 3][0]);
+                tacc[q * 4 + 3][1] = fma(f16vec2(av.w), bv1, tacc[q * 4 + 3][1]);
+            }
+        }
+        [[unroll]] for (int i = 0; i < TM; i++) {
+            acc[i][0] += vec4(vec2(tacc[i][0]), vec2(tacc[i][1]));
+        }
+#else
+        [[unroll]] for (uint kk = 0u; kk < uint(BK); kk++) {
+            vec4 bv = vec4(Bs[kk][tx]);
+            [[unroll]] for (int q = 0; q < TM4; q++) {
+                vec4 av = vec4(As[kk][ty * uint(TM4) + uint(q)]);
                 acc[q * 4 + 0][0] += av.x * bv;
                 acc[q * 4 + 1][0] += av.y * bv;
                 acc[q * 4 + 2][0] += av.z * bv;
                 acc[q * 4 + 3][0] += av.w * bv;
             }
         }
+#endif
         barrier();
     }
 
@@ -136,7 +225,11 @@ void main()
 #endif
             [[unroll]] for (int j = 0; j < TN; j++) {
                 uint col = n0 + tx * uint(TN) + uint(j);
+#ifdef FP16_OUT
+                if (col < pc.N) y[row * pc.ldy + col] = float16_t(acc[i][0][j] * s);
+#else
                 if (col < pc.N) y[row * pc.ldy + col] = acc[i][0][j] * s;
+#endif
             }
         }
     }
