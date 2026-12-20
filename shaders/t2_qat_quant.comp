@@ -1,0 +1,45 @@
+#version 450
+// On-the-fly ternary (t2) STE QAT weight quantizer.
+// Quantizes FP32 master weights W[N, K] per 128-element block to {-1, 0, +1} * fp16(mean(|w|)),
+// matching little_gemm's little_t2_quantize math. Forward uses Wq; backward passes STE grads to W.
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer W { float w[]; };
+layout(std430, binding = 1) writeonly buffer Wq { float wq[]; };
+
+layout(push_constant) uniform P {
+    uint N;
+    uint K;
+    uint nb;
+    uint pad;
+} pc;
+
+shared float sh[128];
+
+void main()
+{
+    uint b = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.N) return;
+
+    uint col = b * 128u + tid;
+    float val = (col < pc.K) ? w[row * pc.K + col] : 0.0;
+    sh[tid] = abs(val);
+    barrier();
+
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        barrier();
+    }
+
+    uint start = b * 128u;
+    uint valid = (pc.K > start) ? min(128u, pc.K - start) : 1u;
+    float sc = unpackHalf2x16(packHalf2x16(vec2(sh[0] / float(valid), 0.0))).x;
+    float safe = (sc > 0.0) ? sc : 1.0;
+    if (col < pc.K) {
+        float t = clamp(round(val / safe), -1.0, 1.0);
+        wq[row * pc.K + col] = t * sc;
+    }
+}

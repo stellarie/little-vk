@@ -353,3 +353,5 @@ gemm_bw_dw_accum_pkf16_f16b_b64x64_t8|gemm_bw.comp|3|32|BM=64 BN=64 TM=8 BW_DW=1
 sumsq|sumsq.comp|2|4|
 adamw|adamw.comp|4|40|
 f32_to_f16|f32_to_f16.comp|2|4|
+lion_slim|lion_slim.comp|4|32|
+t2_qat_quant|t2_qat_quant.comp|2|16|

@@ -118,7 +118,7 @@ pub fn quant_t2(w: &[f32], n: usize, k: usize) -> (Vec<u8>, Vec<u16>, usize) {
             let safe = if sf > 0.0 { sf } else { 1.0 };
             for j in 0..valid {
                 let v = w[r * k + start + j];
-                let t = (v / safe).round().clamp(-1.0, 1.0) as i8;
+                let t = (v / safe).round_ties_even().clamp(-1.0, 1.0) as i8;
                 codes[r * kp + start + j] = (t + 1) as u8;
             }
         }
@@ -145,6 +145,79 @@ pub fn pack_t2(codes: &[u8], n: usize, kp: usize) -> Vec<u32> {
         }
     }
     words
+}
+
+/// Pack t2 codes [N, Kp] -> u8 [N, Kp/4] matching `little-gemm` (`gemm/src/t2.c`) AVX2 layout:
+/// inside each 128-value block (32 bytes), value `j + 32*s` sits in byte `j`, shift `2*s`.
+pub fn pack_t2_gemm(codes: &[u8], n: usize, kp: usize) -> Vec<u8> {
+    let nb = kp / T2_BLOCK;
+    let mut out = vec![0u8; n * nb * 32];
+    for r in 0..n {
+        for blk in 0..nb {
+            let cbase = r * kp + blk * T2_BLOCK;
+            let obase = (r * nb + blk) * 32;
+            for j in 0..32 {
+                let mut byte = 0u8;
+                for s in 0..4 {
+                    byte |= (codes[cbase + j + 32 * s] & 3) << (2 * s);
+                }
+                out[obase + j] = byte;
+            }
+        }
+    }
+    out
+}
+
+/// Repack `little-vk` u32 dot4 layout -> `little-gemm` u8 128-block layout (bit-exact).
+pub fn repack_t2_vk_to_gemm(vk_words: &[u32], n: usize, kp: usize) -> Vec<u8> {
+    let nb = kp / T2_BLOCK;
+    let nw = kp / 16;
+    let mut out = vec![0u8; n * nb * 32];
+    for r in 0..n {
+        for blk in 0..nb {
+            let wbase = r * nw + blk * 8;
+            let obase = (r * nb + blk) * 32;
+            for s in 0..4 {
+                for j in 0..32 {
+                    let idx = j + 32 * s;
+                    let w = idx / 16;
+                    let rem = idx % 16;
+                    let p = rem / 4;
+                    let b = rem % 4;
+                    let code = ((vk_words[wbase + w] >> (8 * b + 2 * p)) & 3) as u8;
+                    out[obase + j] |= code << (2 * s);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Repack `little-gemm` u8 128-block layout -> `little-vk` u32 dot4 layout (bit-exact).
+pub fn repack_t2_gemm_to_vk(gemm_bytes: &[u8], n: usize, kp: usize) -> Vec<u32> {
+    let nb = kp / T2_BLOCK;
+    let nw = kp / 16;
+    let mut out = vec![0u32; n * nw];
+    for r in 0..n {
+        for blk in 0..nb {
+            let wbase = r * nw + blk * 8;
+            let gbase = (r * nb + blk) * 32;
+            for w in 0..8 {
+                let mut word = 0u32;
+                for p in 0..4 {
+                    for b in 0..4 {
+                        let idx = w * 16 + p * 4 + b;
+                        let s = idx / 32;
+                        let j = idx % 32;
+                        let code = ((gemm_bytes[gbase + j] >> (2 * s)) & 3) as u32;
+                        word |= code << (8 * b + 2 * p);
+                    }
+                }
+                out[wbase + w] = word;
+            }
+        }
+    }
+    out
 }
 
 /// Quantize activations X[M, Kp] -> (xq i8 [M, Kp], xs f32 [M], xsum i32 [M, Kp/128]).
