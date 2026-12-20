@@ -1,0 +1,17 @@
+[package]
+name = "little-vk"
+version = "0.1.0"
+edition = "2021"
+description = "Lean native Rust FFI driver, kernels, and DeviceAdamW over the Vulkan 1.3 C host (vkhost.h)"
+
+[lib]
+name = "little_vk"
+path = "rust/lib.rs"
+
+[[bin]]
+name = "vk_bench"
+path = "rust/bin/vk_bench.rs"
+
+[[test]]
+name = "vk_parity"
+path = "rust/tests/vk_parity.rs"
