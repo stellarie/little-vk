@@ -2,7 +2,7 @@
 
 # ♡ little-vk ♡
 
-**Vulkan 1.3 compute kernels and a device-resident training step for small language models~**
+**Zero-Python Vulkan 1.3 compute kernels and native Rust driver for small language models~**
 
 English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md)
 
@@ -14,16 +14,14 @@ English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) ·
 
 ## What is this?
 
-`little-vk` runs small language model inference and full decoder training steps on Vulkan 1.3 GPUs.
+`little-vk` runs small language model inference and device-resident training primitives on Vulkan 1.3 GPUs with zero Python runtime.
 
 It combines two small parts:
 
-- **C11 host and shaders (`src/vkhost.c`, `shaders/`).** Loads `libvulkan.so.1` on Linux or `vulkan-1.dll` on Windows at run time. Compiles 27 GLSL compute shaders into 354 SPIR-V binaries listed in `shaders/variants.txt`.
-- **Python API (`python/little_vk/`).** Reaches the shared library through `ctypes`. Provides dense and MoE inference (`f32`, `f16`, `q8`, `t2`) plus device-resident training with `TrainStep` and `DeviceAdamW`.
+- **C11 host and shaders (`include/vkhost.h`, `src/vkhost.c`, `shaders/`).** Loads `libvulkan.so.1` on Linux or `vulkan-1.dll` on Windows at run time. Compiles 29 GLSL compute shaders into 356 SPIR-V binaries listed in `shaders/variants.txt`.
+- **Zero-dependency Rust crate (`little-vk`, `rust/`).** Calls `liblittle_vk` through raw FFI (`rust/ffi.rs`). Provides dense and quantized GEMM (`f32`, `q8`, `t2`), backward GEMM, `DeviceAdamW`, 8-bit 1-moment `DeviceSlimOptim` (`lion_slim.comp`), STE ternary QAT (`t2_qat_quant.comp`), per-loop activation checkpointing (`run_looped_mlp`), and `vk <-> gemm` `t2` weight repacking.
 
-You keep parameters, gradients, activations, and AdamW moments in GPU memory, sending only compact token batches from Python ♡
-
-<p align="center"><img src="docs/architecture.png" alt="Architecture of little-vk showing host callers connecting through the Python API, the C11 ctypes host library, and the Vulkan 1.3 compute runtime to 354 compiled SPIR-V shaders generated from 27 GLSL compute files." width="860"></p>
+Parameters, gradients, activations, and optimizer state stay in GPU memory while Rust emits structured JSON-lines logs ♡
 
 ## Requirements
 
@@ -31,9 +29,8 @@ You keep parameters, gradients, activations, and AdamW moments in GPU memory, se
 - Vulkan headers (`find_package(Vulkan)`). On Windows without the Vulkan SDK, CMake falls back to `VK_HEADERS` (default `third_party/vulkan-headers/Vulkan-Headers-vulkan-sdk-1.4.309.0/include`).
 - `glslangValidator` or `glslang` on `PATH`.
 - A Vulkan `1.3` driver supporting `VK_KHR_push_descriptor`, subgroup size control, `shaderFloat16`, `storageBuffer16BitAccess`, `shaderInt8`, `storageBuffer8BitAccess`, and `shaderIntegerDotProduct` (Mesa RADV works on Linux).
-- Python `>=3.12,<3.13` and `uv` (installs `numpy`, `psutil`, `pytest`, and `gguf`).
+- Rust toolchain (`cargo`, edition `2021`). The crate has zero external Cargo dependencies.
 - **Windows:** MinGW-w64 GCC and Ninja. CMake links with `-static`, so `liblittle_vk.dll` imports Windows system DLLs only.
-- **Optional (reference benchmarks only):** `llama.cpp` build `b11756` for `bench/llama.py` and `bench/make_gguf.py`. Tests do not need it.
 
 ## Build & Install (｀ω´)ゞ
 
@@ -43,7 +40,7 @@ You keep parameters, gradients, activations, and AdamW moments in GPU memory, se
 git clone https://github.com/stellarie/little-vk.git && cd little-vk
 ```
 
-The C host (`src/`), shaders (`shaders/`), and Python package (`python/little_vk/`) are ready in place.
+The C11 host (`include/`, `src/`), GLSL shaders (`shaders/`), and Rust crate (`rust/`, `Cargo.toml`) are ready in place.
 
 ### 2. Install system packages (Linux)
 
@@ -55,7 +52,7 @@ sudo pacman -S --needed base-devel cmake vulkan-headers vulkan-icd-loader glslan
 
 Your system now has the C compiler, CMake, Vulkan headers, loader, and `glslang`.
 
-### 3. Build the library and shaders
+### 3. Build the C host library and 356 SPIR-V shaders
 
 On Linux:
 
@@ -69,148 +66,119 @@ On Windows (with MinGW-w64 `bin` on `PATH` and Ninja):
 cmake -S . -B build -G Ninja && cmake --build build
 ```
 
-The build writes `build/liblittle_vk.so` on Linux (or `build/liblittle_vk.dll` on Windows) plus 354 SPIR-V files in `build/shaders/`.
+The build writes `build/liblittle_vk.so` on Linux (or `build/liblittle_vk.dll` on Windows) plus 356 SPIR-V files in `build/shaders/`.
 
-### 4. Sync Python and run tests
+### 4. Run the Rust parity test suite
+
+On Linux (`build.rs` embeds `-Wl,-rpath` to `build/`):
 
 ```bash
-uv run pytest -q tests
+cargo test --test vk_parity
 ```
 
-Run `uv run` on Windows without MinGW `bin` on `PATH` to verify the DLL needs no MinGW runtime.
+On Windows PowerShell (add `build` to `PATH` so `liblittle_vk.dll` is found):
 
-## Training step
+```powershell
+$env:PATH = "$PWD\build;$env:PATH"; cargo test --test vk_parity
+```
 
-`little_vk.trainstep.TrainStep` records the full forward and backward pass of a dense decoder in one command buffer. The decoder uses tied embedding and head weights, RMSNorm, RoPE, one KV head, and SwiGLU. It also supports looped layers (`n_loops`, `n_prelude`, `n_coda`, `loop_inject`, `loop_norm`, `loop_bptt`), `valid_vocab`, masked targets (`tgt < 0` ignored), and forward-only `eval_loss()`.
+Cargo runs all 8 parity tests (`vk_parity`) covering buffers, `f32`/`q8`/`t2` GEMMs, backward GEMMs, `DeviceAdamW`, `DeviceSlimOptim`, `t2` STE QAT, loop checkpointing, and `t2` repacking.
 
-- **Optional FP16 mixed precision (`fp16=True`).** Active when the device reports `has_fp16` (`shaderFloat16`). GEMMs use packed FP16 (`PK_F16`, `BK=32` with `K4` bounds checks). Logits, `dlogits`, and MLP activations and gradients (`gu`, `act`, `dact`, `dgu`) use FP16. `softmax_ce_f16` uses **O(1) loss scaling** (`scale=1.0`) to prevent FP16 subnormal underflow, and a final `scale` pass multiplies every parameter gradient by `1/m`.
-- **Attention path (`attn`).** `attn="auto"` selects `"fused"` by default: LDS-tiled causal FlashAttention (`attn_train.comp`, FP32 math), storing only per-row log-sum-exp (`lse`). Pass `attn="gemm"` to run tiled GEMM attention, which keeps `T × T` probabilities per saved slot.
-- **Submits and host traffic.** One step uses three submits: `loss()`, global L2 norm (`sumsq`), and `adamw`. Each step uploads inputs, targets, sorted row indices, and `vocab_size + 1` offsets (`12` bytes per token plus `4 × (vocab_size + 1)` bytes). It reads `4` bytes per token for `row_loss` plus `sumsq` partial sums, summed in float64 on the host.
-- **Gradient accumulation and checkpoints.** `DeviceAdamW(..., accumulate=True)` adds one float32 accumulator per parameter (`30.8 MB` for run F). Call `accumulate_grads(weight)` after each micro-batch (one extra submit per pass); `step()` clears the accumulator in the update submit. `state_dict()` and `load_state_dict()` validate keys, names, shapes, and `t` before writing.
-
-<p align="center"><img src="docs/train-step.png" alt="Device-resident TrainStep and DeviceAdamW cycle across three Vulkan submits, showing batch upload, forward pass, cross-entropy loss with optional FP16 O(1) scaling, backward pass, end-of-step 1/m gradient scaling, optional accumulation, global L2 norm, and clipped AdamW update." width="860"></p>
-
-## Python API
+## Rust API
 
 | Module | What it does |
 |---|---|
-| `little_vk` (`host.py`) | `Ctx`, `Buf`, `Pipe`, `Cmd`, `VkError`, `MANIFEST`, `build_dir()`, and `push()` over `ctypes`. |
-| `little_vk.kernels` | `Weights` and `Dense` forward wrappers for `f32`, `f16`, `q8`, and `t2` with optional residual add. |
-| `little_vk.pack` | Host-side quantization, packing, and NumPy references for `q8` (block 32) and ternary `t2` (block 128). |
-| `little_vk.moe` | `MoeLayer` grouped (segmented) MoE FFN with optional shared expert (`gemm` and `gemv` tiles). |
-| `little_vk.decode` | `DecodeNet` batch-1 decode benchmark driver (no RoPE, static KV cache, random weights). |
-| `little_vk.backward` | `DeviceWeight` and `TrainGemm` per-linear float32 forward and backward GEMMs (`dX`, `dW`). |
-| `little_vk.trainops` | `record()` and `sumsq_groups()` for non-GEMM training dispatches (`rmsnorm`, `rope`, `attn_fwd`, `swiglu`, `softmax_ce`, `adamw`). |
-| `little_vk.trainstep` | `Dims` and `TrainStep` device-resident training and evaluation (`loss()`, `eval_loss()`, `set_params()`, `get_params()`). |
-| `little_vk.adamw` | `DeviceAdamW` global-norm clipping, AdamW update, gradient accumulation, and `state_dict()` export. |
-| `little_vk.measure` | Shared `time_amortized` and per-call timing helpers using GPU timestamps. |
-| `little_vk.benchlib` | `GpuSampler` (`typeperf` on Windows, DRM `fdinfo` on Linux) and machine-load snapshots. |
+| `little_vk::ffi` | Raw C ABI bindings to `include/vkhost.h` (`vkh_init`, `vkh_alloc`, `vkh_pipe`, `vkh_cmd`, `vkh_dispatch`). |
+| `little_vk::host` | Safe RAII wrappers (`VkCtx`, `VkBuf`, `VkPipe`, `VkCmd`, `DeviceInfo`) with live and peak VRAM tracking. |
+| `little_vk::shaders` | `ShaderLib` loader for `shaders/variants.txt` and lazy SPIR-V pipeline creation. |
+| `little_vk::ops` | Push-constant structs and dispatch helpers (`record_gemm_f32`, `record_gemm_q8`, `record_gemm_t2`, `record_t2_qat_quant`, `record_gemm_bw_dx`, `record_gemm_bw_dw`, `record_swiglu`, `record_swiglu_bw`, `record_axpy`). |
+| `little_vk::optim` | `DeviceAdamW` (FP32 2-moment AdamW) and `DeviceSlimOptim` (8-bit 1-moment Lion via `lion_slim.comp`) with global L2 norm clipping. |
+| `little_vk::trainstep` | `run_looped_mlp` and `LoopRunResult` for per-loop activation checkpointing (`O(1)` inner-loop scratch recomputed during backward). |
+| `little_vk::pack` | Host-side `f16` conversion, `q8` (block 32) and ternary `t2` (block 128) quantization, `vk <-> gemm` `t2` repacker (`repack_t2_vk_to_gemm`, `repack_t2_gemm_to_vk`), and CPU reference GEMMs. |
+| `little_vk::log` | Structured `[little-vk]` JSON-lines event logger for device info, VRAM allocations, shader loads, and benchmark results. |
 
 ### Worked round trip
 
-```python
-import numpy as np
-from little_vk import Ctx
-from little_vk.adamw import DeviceAdamW
-from little_vk.trainstep import Dims, TrainStep
+```rust
+use std::path::Path;
+use little_vk::host::VkCtx;
+use little_vk::ops::record_gemm_f32;
+use little_vk::shaders::ShaderLib;
 
-dims = Dims(
-    vocab_size=8192, hidden=256, n_layers=6, n_heads=8,
-    ffn=1024, ctx=512, rope_theta=10000.0, eps=1e-6, fp16=True,
-)
-with Ctx() as ctx:
-    step = TrainStep(ctx, dims, batch=8, seq=512)
-    step.set_params(params)  # float32 arrays matching torch state_dict names
-    opt = DeviceAdamW(step, weight_decay=0.1)
+fn main() -> Result<(), String> {
+    let ctx = VkCtx::new(-1, 0, true)?;
+    let mut shaders = ShaderLib::load(&ctx, Path::new("."))?;
 
-    tokens = np.random.randint(0, dims.vocab_size, size=(8, 513), dtype=np.int32)
-    loss = step.loss(tokens)          # or step.loss(inp, targets) for masked SFT
-    norm = opt.step(lr=1e-3, clip=1.0)
-    val_loss = step.eval_loss(tokens) # forward + cross-entropy only
-    updated = step.get_params()
+    let (m, n, k) = (64u32, 64u32, 64u32);
+    let x = ctx.alloc_slice(&vec![1.0f32; (m * k) as usize], "x")?;
+    let w = ctx.alloc_slice(&vec![0.5f32; (n * k) as usize], "w")?;
+    let y = ctx.alloc_zeros((m * n * 4) as u64, "y")?;
+    let dummy = ctx.alloc_zeros(64, "dummy")?;
+
+    let cmd = ctx.cmd()?;
+    cmd.begin(false)?;
+    record_gemm_f32(&cmd, &mut shaders, &w, &x, &y, &dummy, m, n, k)?;
+    cmd.end()?;
+    cmd.submit(true)?;
+    let out: Vec<f32> = y.read_vec((m * n) as usize)?;
+    println!("y[0] = {}, gpu_us = {:.2}", out[0], cmd.gpu_us());
+    Ok(())
+}
 ```
 
 ## Benchmarks
 
-`bench/train_step_dev.py` times `TrainStep` and `DeviceAdamW` with random parameters and tokens. It defaults to the run F shape (vocab `8192`, hidden `256`, `6` layers, `8` heads, FFN `1024`, ctx `512`) at batch `8 × 512`, needs no dataset or `psutil`, and prints one JSON line. It currently benchmarks float32 `Dims`.
+`vk_bench` (`rust/bin/vk_bench.rs`) probes the Vulkan device and benchmarks `bw_copy` (64 MB) plus `f32`, `q8`, and `t2` GEMMs (`512 × 1024 × 1024`), printing structured `[little-vk]` JSON lines.
+
+On Linux:
 
 ```bash
-uv run python bench/train_step_dev.py
-uv run python bench/train_step_dev.py --attn gemm --steps 5
-uv run python bench/train_step_dev.py --batch 16 --seq 512
-uv run python bench/train_step_dev.py --seq 1024 --ctx 1024
+cargo run --release --bin vk_bench
 ```
 
-> The table below is a **2026-11-18 baseline** measured on an AMD Radeon RX 6600 (8 GB) under Windows, using float32 **before** the December 2026 LDS-tiled FlashAttention and FP16 updates. In that baseline, `auto` chose `gemm`; current code selects `fused` by default.
+On Windows PowerShell:
 
-Each value is the median of 10 steps after 2 warm-up steps, except `8 × 256` fused (5 steps):
+```powershell
+$env:PATH = "$PWD\build;$env:PATH"; cargo run --release --bin vk_bench
+```
 
-| Batch × sequence | `attn` | `loss()` wall | `loss()` GPU | Full step | tokens/s | Dispatches | `device_bytes` | Host up | Host down |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 8 × 512 | gemm | 82.6 ms | 81.6 ms | 85.9 ms | 47,700 | 2,493 | 1.29 GB | 81,924 B | 22,836 B |
-| 8 × 512 | fused (pre-LDS) | 1,259 ms | 1,258 ms | 1,260 ms | 3,250 | 183 | 0.79 GB | 81,924 B | 22,836 B |
-| 8 × 256 | gemm | 32.9 ms | 32.0 ms | 34.8 ms | 58,900 | 1,341 | 0.59 GB | 57,348 B | 14,644 B |
-| 8 × 256 | fused (pre-LDS) | 399 ms | 399 ms | 404 ms | 5,070 | 183 | 0.46 GB | 57,348 B | 14,644 B |
-| 16 × 512 | gemm | 161 ms | 160 ms | 163 ms | 50,200 | 4,797 | 2.46 GB | 131,076 B | 39,220 B |
-| 8 × 1024 (ctx 1024) | gemm | 190 ms | 188 ms | 192 ms | 42,700 | 4,797 | 3.40 GB | 131,076 B | 39,220 B |
+Measured on an AMD Radeon RX 6600 (8 GB, 28 CU) under Windows:
 
-Two repeat runs at `8 × 512` took `86.2 ms` and `84.7 ms`. On 2026-11-17 on the same machine (`8 × 512`), the earlier per-linear path (`TrainGemm`) spent about `640 ms` wall on GEMMs alone, and 8 CPU threads with `little-gemm` took about `226 ms` for all GEMMs.
+| Kernel | Shape / Size | GPU time | Throughput |
+|---|---|---:|---:|
+| `bw_copy` | 64 MB (`reps=4`) | 1,130.40 us | 474.94 GB/s |
+| `gemm_f32_b64x64_t8` | `512 × 1024 × 1024` | 256.08 us | 4,192.99 GFLOP/s |
+| `gemm_q8_b64x64_t8` | `512 × 1024 × 1024` | 196.44 us | 5,466.00 GFLOP/s |
+| `gemm_t2_b64x64_t8` | `512 × 1024 × 1024` | 102.20 us | 10,506.28 GFLOP/s |
 
 ## Configuration
 
 | Setting | Where | Default |
 |---|---|---|
-| `LITTLE_VK_BUILD` | environment (`host.py`) | `build` |
 | `VK_HEADERS` | CMake cache (Windows fallback) | `third_party/vulkan-headers/Vulkan-Headers-vulkan-sdk-1.4.309.0/include` |
-| `Dims.fp16` | `TrainStep` `Dims` | `False` (requires `has_fp16`) |
-| `attn` | `TrainStep(..., attn=...)` | `"auto"` (selects `"fused"`) |
-| `accumulate` | `DeviceAdamW(..., accumulate=...)` | `False` |
-| `LLAMA_BENCH_CPU` | environment (`bench/llama.py`) | `third_party/llama.cpp/build-cpu/bin/llama-bench` (Win: `third_party/llama-cpu/llama-bench.exe`) |
-| `LLAMA_BENCH_VULKAN` | environment (`bench/llama.py`) | `third_party/llama.cpp/build-vulkan/bin/llama-bench` (Win: `third_party/llama-vulkan/llama-bench.exe`) |
-| `LLAMA_QUANTIZE` | environment (`bench/make_gguf.py`) | `third_party/llama.cpp/build-cpu/bin/llama-quantize` (Win: `third_party/llama-cpu/llama-quantize.exe`) |
-| `HIP_VISIBLE_DEVICES` | environment (`bench/train_step.py`) | `-1` when unset |
+| `device_index` | `VkCtx::new(device_index, ...)` | `-1` (auto-select discrete GPU) |
+| `enable_timestamps` | `VkCtx::new(..., timestamps)` | `true` for GPU microsecond timing |
+| `checkpoint` | `run_looped_mlp(..., checkpoint)` | `true` saves loop-boundary states only |
 
 ## Limits (´ ˘ `)
 
-- **Precision:** Parameters, gradients, `DeviceAdamW` moments, and `attn_train.comp` stay float32. `Dims.fp16=True` falls back to float32 when the device lacks `shaderFloat16`.
-- **Decoder shape:** `TrainStep` trains a dense decoder with one KV head only (no MoE or ternary weights). `hidden`, `ffn`, and `qkv` width (`hidden + 2 × head_dim`) must be multiples of `16`. `vocab_size` must be a multiple of `4`. `head_dim` must be even in `2..128`. `seq` must be in `1..ctx`.
-- **Workgroup limits:** `TrainStep` checks grids against `65,535` workgroups per dimension before allocating buffers. `batch × seq <= 65,535`, `vocab_size <= 65,532`, `batch × seq × hidden <= 16,776,960`, `hidden <= 2,097,120`, and `ffn <= 2,097,120`.
-- **Buffer limits:** `TrainStep` raises `ValueError` before allocation if any single buffer exceeds `ctx.info["max_alloc"]`. `DeviceAdamW` rejects any parameter with more than `16,776,960` elements.
-- **GEMM attention:** `attn="gemm"` raises `ValueError` unless `head_dim` is a multiple of `16`, storage offset alignment divides `16`, and each score buffer fits within `max_alloc`.
-- **Optimizer state:** `DeviceAdamW.state_dict()` raises `ValueError` while accumulated gradients wait for a step. `load_state_dict()` does not verify finiteness. `step()` raises `FloatingPointError` on a non-finite norm without modifying parameters.
-- **Decode & subgroups:** `attn_decode` accepts KV length `1..512`. `attn_decode`, `argmax`, `rmsnorm_q`, `quant_rows`, `quant_rows_t2`, and `gemv_q` require a subgroup size of at least `32`.
-- **Benchmark scope:** `DecodeNet` has no RoPE, a static KV cache, and random weights. GPU load sampling uses `typeperf` on Windows and DRM `fdinfo` (`amdgpu`) on Linux; `bench/train_step_dev.py` reports no GPU load.
+- **Subgroup size:** `attn_decode`, `argmax`, `rmsnorm_q`, `quant_rows`, `quant_rows_t2`, and `gemv_q` require a subgroup size of at least `32`.
+- **Windows DLL search path:** `build.rs` sets `-Wl,-rpath` on Linux only; on Windows, place `build/` on `PATH` when running `cargo test` or `cargo run`.
+- **Quantization blocks:** `q8` pads `K` to multiples of `32`; ternary `t2` pads `K` to multiples of `128`.
+- **Optimizer limits:** `DeviceAdamW` and `DeviceSlimOptim` clip gradients by global L2 norm on the host from `sumsq` partial sums and reject non-finite norms without modifying parameters.
 
 ## Develop
 
-Run the test suite (625 collected tests):
+Run all 8 native Rust parity tests:
 
 ```bash
-uv run pytest -q tests
+cargo test --test vk_parity
 ```
 
-Regenerate `shaders/variants.txt` after editing variant tables, then rebuild:
+Run the release microbenchmark:
 
 ```bash
-uv run python shaders/gen_variants.py
-```
-
-Other benchmark scripts (run with `uv run python bench/<script>.py --help` for options):
-
-```bash
-uv run python bench/roofline.py --quick
-uv run python bench/decode.py --quick
-uv run python bench/train_gemm.py --quick
-```
-
-To run the optional `llama.cpp` reference benchmarks (`b11756`) on Linux:
-
-```bash
-git clone --branch b11756 --depth 1 https://github.com/ggml-org/llama.cpp third_party/llama.cpp
-cmake -S third_party/llama.cpp -B third_party/llama.cpp/build-cpu -DGGML_VULKAN=OFF
-cmake -S third_party/llama.cpp -B third_party/llama.cpp/build-vulkan -DGGML_VULKAN=ON
-cmake --build third_party/llama.cpp/build-cpu --target llama-bench llama-quantize -j
-cmake --build third_party/llama.cpp/build-vulkan --target llama-bench -j
+cargo run --release --bin vk_bench
 ```
 
 ## Related
