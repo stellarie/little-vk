@@ -18,7 +18,7 @@
 
 次の 2 つの小さな要素で構成されています。
 
-- **C11 ホストとシェーダー（`include/vkhost.h`、`src/vkhost.c`、`shaders/`）。** 実行時に Linux の `libvulkan.so.1` または Windows の `vulkan-1.dll` を動的に読み込みます。`shaders/variants.txt` に従い、34 個の GLSL コンピュートシェーダーを 369 本の SPIR-V バイナリへコンパイルします（FP16 KV キャッシュ付き GQA デコード・プリフィル注意、バッチ argmax、複数行 `t2` GEMV を含む）。
+- **C11 ホストとシェーダー（`include/vkhost.h`、`src/vkhost.c`、`shaders/`）。** 実行時に Linux の `libvulkan.so.1` または Windows の `vulkan-1.dll` を動的に読み込みます。`shaders/variants.txt` に従い、40 個の GLSL コンピュートシェーダーを 383 本の SPIR-V バイナリへコンパイルします（FP16 KV キャッシュ付き GQA デコード・プリフィル注意、バッチ argmax、複数行 `t2` GEMV、OCR 学習プリミティブ `l2norm` / `cosface_kl` / `q8_ste_quant` / `ema_update` / `attn_mha_bidir` / `ocr_tok` を含む）。
 - **依存ゼロの Rust クレート（`little-vk`、`rust/`）。** 生の FFI（`rust/ffi.rs`）経由で `liblittle_vk` を呼び出します。密・量子化 GEMM（`f32`、`q8`、`t2`）、逆伝播 GEMM、`DeviceAdamW`、8-bit 1 モーメント `DeviceSlimOptim`（`lion_slim.comp`）、STE 三値 QAT（`t2_qat_quant.comp`）、ループ単位のアクティベーションチェックポイント（`run_looped_mlp`）、`vk <-> gemm` `t2` 重みリパッカーを提供します。
 
 パラメータ、勾配、アクティベーション、オプティマイザ状態はすべて GPU メモリに常駐し、Rust 側は構造化 JSON-lines ログを出力します ♡
@@ -52,7 +52,7 @@ sudo pacman -S --needed base-devel cmake vulkan-headers vulkan-icd-loader glslan
 
 C コンパイラ、CMake、Vulkan ヘッダー、ローダー、`glslang` が揃います。
 
-### 3. C ホストライブラリと 369 本の SPIR-V シェーダーをビルドする
+### 3. C ホストライブラリと 383 本の SPIR-V シェーダーをビルドする
 
 Linux:
 
@@ -66,7 +66,7 @@ Windows（MinGW-w64 の `bin` を `PATH` に追加し、Ninja を導入済みで
 cmake -S . -B build -G Ninja && cmake --build build
 ```
 
-Linux では `build/liblittle_vk.so`（Windows では `build/liblittle_vk.dll`）と、`build/shaders/` 配下に 369 本の SPIR-V ファイルが生成されます。
+Linux では `build/liblittle_vk.so`（Windows では `build/liblittle_vk.dll`）と、`build/shaders/` 配下に 383 本の SPIR-V ファイルが生成されます。
 
 ### 4. Rust パリティテストを実行する
 
@@ -82,7 +82,7 @@ Windows PowerShell（`liblittle_vk.dll` を解決するため `build` を `PATH`
 $env:PATH = "$PWD\build;$env:PATH"; cargo test --test vk_parity
 ```
 
-Cargo が全 8 件のパリティテスト（`vk_parity`）を実行し、バッファ、`f32`/`q8`/`t2` GEMM、逆伝播 GEMM、`DeviceAdamW`、`DeviceSlimOptim`、`t2` STE QAT、ループチェックポイント、`t2` リパッキングを検証します。
+Cargo が全 14 件のパリティテスト（`vk_parity`）を実行し、バッファ、`f32`/`q8`/`t2` GEMM、逆伝播 GEMM、`DeviceAdamW`、`DeviceSlimOptim`、`t2` STE QAT、ループチェックポイント、`t2` リパッキング、OCR 学習カーネル（`l2norm`、`cosface_kl`、`q8_ste_quant`、`ema_update`、`attn_mha_bidir`、`ocr_tok`）を検証します。
 
 ## Rust API
 
@@ -91,7 +91,7 @@ Cargo が全 8 件のパリティテスト（`vk_parity`）を実行し、バッ
 | `little_vk::ffi` | `include/vkhost.h` 向けの生 C ABI バインディング（`vkh_init`、`vkh_alloc`、`vkh_pipe`、`vkh_cmd`、`vkh_dispatch`）。 |
 | `little_vk::host` | 現在・ピーク VRAM 追跡を備えた安全な RAII ラッパー（`VkCtx`、`VkBuf`、`VkPipe`、`VkCmd`、`DeviceInfo`）。 |
 | `little_vk::shaders` | `shaders/variants.txt` ローダー `ShaderLib` と遅延 SPIR-V パイプライン生成。 |
-| `little_vk::ops` | Push-constant 構造体とディスパッチ関数（`record_gemm_f32`、`record_gemm_q8`、`record_gemm_t2`、`record_t2_qat_quant`、`record_gemm_bw_dx`、`record_gemm_bw_dw`、`record_swiglu`、`record_swiglu_bw`、`record_axpy`）。 |
+| `little_vk::ops` | Push-constant 構造体とディスパッチ関数（`record_gemm_f32`、`record_gemm_q8`、`record_gemm_t2`、`record_t2_qat_quant`、`record_gemm_bw_dx`、`record_gemm_bw_dw`、`record_swiglu`、`record_swiglu_bw`、`record_axpy`、および `l2norm`、`cosface_kl`、`q8_ste_quant`、`ema_update`、`attn_mha_bidir`、`ocr_tok`）。 |
 | `little_vk::optim` | 全体 L2 ノルムクリップ付きの `DeviceAdamW`（FP32 2 モーメント）および `DeviceSlimOptim`（`lion_slim.comp` による 8-bit 1 モーメント Lion）。 |
 | `little_vk::trainstep` | ループ単位のアクティベーションチェックポイント `run_looped_mlp` と `LoopRunResult`（逆伝播時に `O(1)` スクラッチバッファでループ内アクティベーションを再計算）。 |
 | `little_vk::pack` | ホスト側 `f16` 変換、`q8`（ブロック 32）と三値 `t2`（ブロック 128）の量子化、`vk <-> gemm` `t2` リパッカー（`repack_t2_vk_to_gemm`、`repack_t2_gemm_to_vk`）、CPU 参照 GEMM。 |
@@ -169,7 +169,7 @@ Windows 上の AMD Radeon RX 6600（8 GB、28 CU）での実測値です。
 
 ## 開発
 
-全 8 件のネイティブ Rust パリティテストを実行します。
+全 14 件のネイティブ Rust パリティテストを実行します。
 
 ```bash
 cargo test --test vk_parity

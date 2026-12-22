@@ -18,7 +18,7 @@
 
 它由两个精简部分组成：
 
-- **C11 宿主与着色器（`include/vkhost.h`、`src/vkhost.c`、`shaders/`）。** 运行时动态加载 Linux 的 `libvulkan.so.1` 或 Windows 的 `vulkan-1.dll`。按 `shaders/variants.txt` 将 34 个 GLSL 计算着色器编译为 369 个 SPIR-V 二进制文件，涵盖带 FP16 KV 缓存的 GQA 解码/预填充注意力、批量 argmax 与多行 `t2` GEMV。
+- **C11 宿主与着色器（`include/vkhost.h`、`src/vkhost.c`、`shaders/`）。** 运行时动态加载 Linux 的 `libvulkan.so.1` 或 Windows 的 `vulkan-1.dll`。按 `shaders/variants.txt` 将 40 个 GLSL 计算着色器编译为 383 个 SPIR-V 二进制文件，涵盖带 FP16 KV 缓存的 GQA 解码/预填充注意力、批量 argmax、多行 `t2` GEMV 与 OCR 训练原语（`l2norm`、`cosface_kl`、`q8_ste_quant`、`ema_update`、`attn_mha_bidir`、`ocr_tok`）。
 - **零依赖 Rust crate（`little-vk`、`rust/`）。** 通过原生 FFI（`rust/ffi.rs`）调用 `liblittle_vk`。提供稠密与量化 GEMM（`f32`、`q8`、`t2`）、反向 GEMM、`DeviceAdamW`、8-bit 单动量 `DeviceSlimOptim`（`lion_slim.comp`）、STE 三值 QAT（`t2_qat_quant.comp`）、逐循环激活检查点（`run_looped_mlp`）以及 `vk <-> gemm` `t2` 权重重排。
 
 参数、梯度、激活值与优化器状态全部驻留在 GPU 显存中，Rust 端输出结构化 JSON-lines 日志 ♡
@@ -52,7 +52,7 @@ sudo pacman -S --needed base-devel cmake vulkan-headers vulkan-icd-loader glslan
 
 此时系统已安装 C 编译器、CMake、Vulkan 头文件、加载器与 `glslang`。
 
-### 3. 构建 C 宿主库与 369 个 SPIR-V 着色器
+### 3. 构建 C 宿主库与 383 个 SPIR-V 着色器
 
 Linux：
 
@@ -66,7 +66,7 @@ Windows（确保 MinGW-w64 `bin` 目录在 `PATH` 中，并已安装 Ninja）：
 cmake -S . -B build -G Ninja && cmake --build build
 ```
 
-构建将在 Linux 下生成 `build/liblittle_vk.so`（Windows 下为 `build/liblittle_vk.dll`），并在 `build/shaders/` 中生成 369 个 SPIR-V 文件。
+构建将在 Linux 下生成 `build/liblittle_vk.so`（Windows 下为 `build/liblittle_vk.dll`），并在 `build/shaders/` 中生成 383 个 SPIR-V 文件。
 
 ### 4. 运行 Rust 一致性测试集
 
@@ -82,7 +82,7 @@ Windows PowerShell（将 `build` 加入 `PATH` 以便加载 `liblittle_vk.dll`�
 $env:PATH = "$PWD\build;$env:PATH"; cargo test --test vk_parity
 ```
 
-Cargo 将运行全部 8 项一致性测试（`vk_parity`），覆盖缓冲区、`f32`/`q8`/`t2` GEMM、反向 GEMM、`DeviceAdamW`、`DeviceSlimOptim`、`t2` STE QAT、循环检查点与 `t2` 重排。
+Cargo 将运行全部 14 项一致性测试（`vk_parity`），覆盖缓冲区、`f32`/`q8`/`t2` GEMM、反向 GEMM、`DeviceAdamW`、`DeviceSlimOptim`、`t2` STE QAT、循环检查点、`t2` 重排与 OCR 训练内核（`l2norm`、`cosface_kl`、`q8_ste_quant`、`ema_update`、`attn_mha_bidir`、`ocr_tok`）。
 
 ## Rust API
 
@@ -91,7 +91,7 @@ Cargo 将运行全部 8 项一致性测试（`vk_parity`），覆盖缓冲区、
 | `little_vk::ffi` | 对应 `include/vkhost.h` 的原生 C ABI 绑定（`vkh_init`、`vkh_alloc`、`vkh_pipe`、`vkh_cmd`、`vkh_dispatch`）。 |
 | `little_vk::host` | 带实时与峰值显存追踪的安全 RAII 封装（`VkCtx`、`VkBuf`、`VkPipe`、`VkCmd`、`DeviceInfo`）。 |
 | `little_vk::shaders` | `shaders/variants.txt` 注册表加载器 `ShaderLib` 与按需 SPIR-V 管线创建。 |
-| `little_vk::ops` | Push-constant 结构体与调度封装（`record_gemm_f32`、`record_gemm_q8`、`record_gemm_t2`、`record_t2_qat_quant`、`record_gemm_bw_dx`、`record_gemm_bw_dw`、`record_swiglu`、`record_swiglu_bw`、`record_axpy`）。 |
+| `little_vk::ops` | Push-constant 结构体与调度封装（`record_gemm_f32`、`record_gemm_q8`、`record_gemm_t2`、`record_t2_qat_quant`、`record_gemm_bw_dx`、`record_gemm_bw_dw`、`record_swiglu`、`record_swiglu_bw`、`record_axpy`，以及 `l2norm`、`cosface_kl`、`q8_ste_quant`、`ema_update`、`attn_mha_bidir`、`ocr_tok`）。 |
 | `little_vk::optim` | 带全局 L2 范数裁剪的 `DeviceAdamW`（FP32 双动量）与 `DeviceSlimOptim`（基于 `lion_slim.comp` 的 8-bit 单动量 Lion）。 |
 | `little_vk::trainstep` | 逐循环激活检查点 `run_looped_mlp` 与 `LoopRunResult`（反向传播时在 `O(1)` 暂存缓冲区中重算循环内部激活）。 |
 | `little_vk::pack` | 主机端 `f16` 转换、`q8`（块 32）与三值 `t2`（块 128）量化、`vk <-> gemm` `t2` 重排器（`repack_t2_vk_to_gemm`、`repack_t2_gemm_to_vk`）及 CPU 参考 GEMM。 |
@@ -169,7 +169,7 @@ $env:PATH = "$PWD\build;$env:PATH"; cargo run --release --bin vk_bench
 
 ## 开发
 
-运行全部 8 项原生 Rust 一致性测试：
+运行全部 14 项原生 Rust 一致性测试：
 
 ```bash
 cargo test --test vk_parity

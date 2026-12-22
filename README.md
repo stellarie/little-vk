@@ -18,7 +18,7 @@ English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) ·
 
 It combines two small parts:
 
-- **C11 host and shaders (`include/vkhost.h`, `src/vkhost.c`, `shaders/`).** Loads `libvulkan.so.1` on Linux or `vulkan-1.dll` on Windows at run time. Compiles 34 GLSL compute shaders into 369 SPIR-V binaries listed in `shaders/variants.txt`, including GQA decode/prefill attention with FP16 KV-cache, batched argmax, and multi-row `t2` GEMV.
+- **C11 host and shaders (`include/vkhost.h`, `src/vkhost.c`, `shaders/`).** Loads `libvulkan.so.1` on Linux or `vulkan-1.dll` on Windows at run time. Compiles 40 GLSL compute shaders into 383 SPIR-V binaries listed in `shaders/variants.txt`, including GQA decode/prefill attention with FP16 KV-cache, batched argmax, multi-row `t2` GEMV, and OCR training primitives (`l2norm`, `cosface_kl`, `q8_ste_quant`, `ema_update`, `attn_mha_bidir`, `ocr_tok`).
 - **Zero-dependency Rust crate (`little-vk`, `rust/`).** Calls `liblittle_vk` through raw FFI (`rust/ffi.rs`). Provides dense and quantized GEMM (`f32`, `q8`, `t2`), backward GEMM, `DeviceAdamW`, 8-bit 1-moment `DeviceSlimOptim` (`lion_slim.comp`), STE ternary QAT (`t2_qat_quant.comp`), per-loop activation checkpointing (`run_looped_mlp`), and `vk <-> gemm` `t2` weight repacking.
 
 Parameters, gradients, activations, and optimizer state stay in GPU memory while Rust emits structured JSON-lines logs ♡
@@ -52,7 +52,7 @@ sudo pacman -S --needed base-devel cmake vulkan-headers vulkan-icd-loader glslan
 
 Your system now has the C compiler, CMake, Vulkan headers, loader, and `glslang`.
 
-### 3. Build the C host library and 369 SPIR-V shaders
+### 3. Build the C host library and 383 SPIR-V shaders
 
 On Linux:
 
@@ -66,7 +66,7 @@ On Windows (with MinGW-w64 `bin` on `PATH` and Ninja):
 cmake -S . -B build -G Ninja && cmake --build build
 ```
 
-The build writes `build/liblittle_vk.so` on Linux (or `build/liblittle_vk.dll` on Windows) plus 369 SPIR-V files in `build/shaders/`.
+The build writes `build/liblittle_vk.so` on Linux (or `build/liblittle_vk.dll` on Windows) plus 383 SPIR-V files in `build/shaders/`.
 
 ### 4. Run the Rust parity test suite
 
@@ -82,7 +82,7 @@ On Windows PowerShell (add `build` to `PATH` so `liblittle_vk.dll` is found):
 $env:PATH = "$PWD\build;$env:PATH"; cargo test --test vk_parity
 ```
 
-Cargo runs all 8 parity tests (`vk_parity`) covering buffers, `f32`/`q8`/`t2` GEMMs, backward GEMMs, `DeviceAdamW`, `DeviceSlimOptim`, `t2` STE QAT, loop checkpointing, and `t2` repacking.
+Cargo runs all 14 parity tests (`vk_parity`) covering buffers, `f32`/`q8`/`t2` GEMMs, backward GEMMs, `DeviceAdamW`, `DeviceSlimOptim`, `t2` STE QAT, loop checkpointing, `t2` repacking, and OCR training kernels (`l2norm`, `cosface_kl`, `q8_ste_quant`, `ema_update`, `attn_mha_bidir`, `ocr_tok`).
 
 ## Rust API
 
@@ -91,7 +91,7 @@ Cargo runs all 8 parity tests (`vk_parity`) covering buffers, `f32`/`q8`/`t2` GE
 | `little_vk::ffi` | Raw C ABI bindings to `include/vkhost.h` (`vkh_init`, `vkh_alloc`, `vkh_pipe`, `vkh_cmd`, `vkh_dispatch`). |
 | `little_vk::host` | Safe RAII wrappers (`VkCtx`, `VkBuf`, `VkPipe`, `VkCmd`, `DeviceInfo`) with live and peak VRAM tracking. |
 | `little_vk::shaders` | `ShaderLib` loader for `shaders/variants.txt` and lazy SPIR-V pipeline creation. |
-| `little_vk::ops` | Push-constant structs and dispatch helpers (`record_gemm_f32`, `record_gemm_q8`, `record_gemm_t2`, `record_t2_qat_quant`, `record_gemm_bw_dx`, `record_gemm_bw_dw`, `record_swiglu`, `record_swiglu_bw`, `record_axpy`). |
+| `little_vk::ops` | Push-constant structs and dispatch helpers (`record_gemm_f32`, `record_gemm_q8`, `record_gemm_t2`, `record_t2_qat_quant`, `record_gemm_bw_dx`, `record_gemm_bw_dw`, `record_swiglu`, `record_swiglu_bw`, `record_axpy`, plus `l2norm`, `cosface_kl`, `q8_ste_quant`, `ema_update`, `attn_mha_bidir`, `ocr_tok`). |
 | `little_vk::optim` | `DeviceAdamW` (FP32 2-moment AdamW) and `DeviceSlimOptim` (8-bit 1-moment Lion via `lion_slim.comp`) with global L2 norm clipping. |
 | `little_vk::trainstep` | `run_looped_mlp` and `LoopRunResult` for per-loop activation checkpointing (`O(1)` inner-loop scratch recomputed during backward). |
 | `little_vk::pack` | Host-side `f16` conversion, `q8` (block 32) and ternary `t2` (block 128) quantization, `vk <-> gemm` `t2` repacker (`repack_t2_vk_to_gemm`, `repack_t2_gemm_to_vk`), and CPU reference GEMMs. |
@@ -169,7 +169,7 @@ Measured on an AMD Radeon RX 6600 (8 GB, 28 CU) under Windows:
 
 ## Develop
 
-Run all 8 native Rust parity tests:
+Run all 14 native Rust parity tests:
 
 ```bash
 cargo test --test vk_parity

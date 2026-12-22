@@ -5,8 +5,11 @@ use std::path::PathBuf;
 use little_vk::host::VkCtx;
 use little_vk::log::{json_str, log_event};
 use little_vk::ops::{
-    ceil_div, record_gemm_bw_dw, record_gemm_bw_dx, record_gemm_f32, record_gemm_q8,
-    record_gemm_t2, record_t2_qat_quant, GemmBwPush, RmsNormPush, SoftmaxCePush, SwiGluPush,
+    ceil_div, record_attn_mha_bidir_bw, record_attn_mha_bidir_fwd, record_attn_mha_cls_bw,
+    record_attn_mha_cls_fwd, record_cosface_kl_fwbw, record_ema_update, record_gemm_bw_dw,
+    record_gemm_bw_dx, record_gemm_f32, record_gemm_q8, record_gemm_t2, record_l2norm_bw,
+    record_l2norm_fwd, record_q8_ste_quant, record_t2_qat_quant, CosFaceKlPush, GemmBwPush,
+    RmsNormPush, SoftmaxCePush, SwiGluPush,
 };
 use little_vk::optim::{DeviceAdamW, DeviceSlimOptim, ParamSpec, CLIP_EPS};
 use little_vk::pack::{
@@ -571,4 +574,516 @@ fn test_t2_repacker_roundtrip() {
             ("pass", "true".to_string()),
         ],
     );
+}
+
+fn f32_round_f16(v: f32) -> f32 {
+    // IEEE 754 binary32 -> binary16 round-to-nearest-even -> binary32
+    let bits = v.to_bits();
+    let sign = (bits >> 16) & 0x8000;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let frac = bits & 0x007f_ffff;
+    let h: u16 = if exp <= 0 {
+        if exp < -10 {
+            sign as u16
+        } else {
+            let m = (frac | 0x0080_0000) >> (1 - exp);
+            let round = (m & 0x1fff) > 0x1000 || ((m & 0x1fff) == 0x1000 && ((m >> 13) & 1) != 0);
+            (sign | ((m >> 13) + round as u32)) as u16
+        }
+    } else if exp >= 31 {
+        (sign | 0x7c00) as u16
+    } else {
+        let round = (frac & 0x1fff) > 0x1000 || ((frac & 0x1fff) == 0x1000 && ((frac >> 13) & 1) != 0);
+        let h_val = (exp as u32) << 10 | (frac >> 13);
+        (sign | (h_val + round as u32)) as u16
+    };
+    f16_to_f32(h)
+}
+
+#[test]
+fn test_l2norm_parity() {
+    let ctx = VkCtx::new(-1, 0, true).expect("vkh_create failed");
+    let mut shaders = ShaderLib::load(&ctx, &repo_root()).unwrap();
+    let mut seed = 101u64;
+    let (n, d) = (16usize, 192usize);
+    let eps = 1e-12f32;
+    let mut x: Vec<f32> = (0..n * d).map(|_| lcg_f32(&mut seed)).collect();
+    // Make row 0 all zeros to verify eps clamping.
+    for j in 0..d {
+        x[j] = 0.0;
+    }
+    let g_norm: Vec<f32> = (0..n * d).map(|_| lcg_f32(&mut seed)).collect();
+
+    let x_buf = ctx.alloc_slice(&x, "test.l2_x").unwrap();
+    let x_norm_buf = ctx.alloc_zeros((n * d * 4) as u64, "test.l2_xnorm").unwrap();
+    let inv_norm_buf = ctx.alloc_zeros((n * 4) as u64, "test.l2_inv").unwrap();
+    let g_norm_buf = ctx.alloc_slice(&g_norm, "test.l2_gnorm").unwrap();
+    let d_x_buf = ctx.alloc_zeros((n * d * 4) as u64, "test.l2_dx").unwrap();
+
+    let cmd = ctx.cmd().unwrap();
+    cmd.begin(false).unwrap();
+    record_l2norm_fwd(&cmd, &mut shaders, &x_buf, &x_norm_buf, &inv_norm_buf, n as u32, d as u32, eps).unwrap();
+    cmd.barrier().unwrap();
+    record_l2norm_bw(&cmd, &mut shaders, &g_norm_buf, &x_norm_buf, &inv_norm_buf, &d_x_buf, n as u32, d as u32).unwrap();
+    cmd.end().unwrap();
+    cmd.submit(true).unwrap();
+
+    let got_xnorm: Vec<f32> = x_norm_buf.read_vec(0, n * d).unwrap();
+    let got_inv: Vec<f32> = inv_norm_buf.read_vec(0, n).unwrap();
+    let got_dx: Vec<f32> = d_x_buf.read_vec(0, n * d).unwrap();
+
+    let mut exp_xnorm = vec![0.0f32; n * d];
+    let mut exp_inv = vec![0.0f32; n];
+    let mut exp_dx = vec![0.0f32; n * d];
+    for r in 0..n {
+        let ss: f64 = (0..d).map(|j| (x[r * d + j] as f64).powi(2)).sum();
+        let inv_n = 1.0 / ss.sqrt().max(eps as f64);
+        exp_inv[r] = inv_n as f32;
+        let mut dot_gx = 0.0f64;
+        for j in 0..d {
+            let xn = x[r * d + j] as f64 * inv_n;
+            exp_xnorm[r * d + j] = xn as f32;
+            dot_gx += g_norm[r * d + j] as f64 * xn;
+        }
+        for j in 0..d {
+            exp_dx[r * d + j] = (inv_n * (g_norm[r * d + j] as f64 - dot_gx * exp_xnorm[r * d + j] as f64)) as f32;
+        }
+    }
+
+    let xn_err = max_abs_err(&got_xnorm, &exp_xnorm);
+    let inv_err = max_abs_err(&got_inv[1..], &exp_inv[1..]);
+    let inv0_rel = (got_inv[0] - exp_inv[0]).abs() / exp_inv[0].abs();
+    let dx_err_nz = max_abs_err(&got_dx[d..], &exp_dx[d..]);
+    let dx0_rel = got_dx[..d]
+        .iter()
+        .zip(exp_dx[..d].iter())
+        .map(|(a, b)| (a - b).abs() / b.abs().max(1.0))
+        .fold(0.0f32, f32::max);
+    assert!(xn_err < 1e-5, "l2norm_fwd x_norm err={}", xn_err);
+    assert!(inv_err < 1e-5, "l2norm_fwd inv_norm err={}", inv_err);
+    assert!(inv0_rel < 1e-5, "l2norm_fwd zero-row inv_norm rel_err={}", inv0_rel);
+    assert!(dx_err_nz < 1e-5, "l2norm_bw d_x err={}", dx_err_nz);
+    assert!(dx0_rel < 1e-5, "l2norm_bw zero-row d_x rel_err={}", dx0_rel);
+}
+
+#[test]
+fn test_cosface_kl_parity() {
+    let ctx = VkCtx::new(-1, 0, true).expect("vkh_create failed");
+    let mut shaders = ShaderLib::load(&ctx, &repo_root()).unwrap();
+    let mut seed = 202u64;
+    let (b, c) = (8usize, 300usize);
+    let total_batch = 16u32;
+    let cos_sim: Vec<f32> = (0..b * c).map(|_| lcg_f32(&mut seed)).collect();
+    let teacher_logits: Vec<f32> = (0..b * c).map(|_| lcg_f32(&mut seed) * 10.0).collect();
+    let labels: Vec<u32> = (0..b).map(|i| ((i * 37 + 11) % c) as u32).collect();
+    let use_kl: Vec<u32> = (0..b).map(|i| (i % 2) as u32).collect();
+
+    let cs_buf = ctx.alloc_slice(&cos_sim, "test.cf_cs").unwrap();
+    let tl_buf = ctx.alloc_slice(&teacher_logits, "test.cf_tl").unwrap();
+    let lb_buf = ctx.alloc_slice(&labels, "test.cf_lb").unwrap();
+    let uk_buf = ctx.alloc_slice(&use_kl, "test.cf_uk").unwrap();
+    let dcos_buf = ctx.alloc_zeros((b * c * 4) as u64, "test.cf_dcos").unwrap();
+    let loss_buf = ctx.alloc_zeros((b * 4) as u64, "test.cf_loss").unwrap();
+
+    for &(kl_alpha, smooth) in &[(0.0f32, 0.0f32), (0.35f32, 0.1f32)] {
+        let push = CosFaceKlPush {
+            b: b as u32,
+            c: c as u32,
+            total_batch,
+            s: 24.0,
+            margin: 0.25,
+            smooth,
+            kl_alpha,
+            kl_temp: 2.0,
+        };
+        let cmd = ctx.cmd().unwrap();
+        cmd.begin(false).unwrap();
+        record_cosface_kl_fwbw(&cmd, &mut shaders, &cs_buf, &tl_buf, &lb_buf, &uk_buf, &dcos_buf, &loss_buf, push).unwrap();
+        cmd.end().unwrap();
+        cmd.submit(true).unwrap();
+
+        let got_dcos: Vec<f32> = dcos_buf.read_vec(0, b * c).unwrap();
+        let got_loss: Vec<f32> = loss_buf.read_vec(0, b).unwrap();
+
+        let mut exp_dcos = vec![0.0f32; b * c];
+        let mut exp_loss = vec![0.0f32; b];
+        for i in 0..b {
+            let lbl = labels[i] as usize;
+            let do_kl = use_kl[i] != 0 && kl_alpha > 0.0;
+            let ce_w = if do_kl { 1.0 - kl_alpha as f64 } else { 1.0 };
+            let logits_ce: Vec<f64> = (0..c)
+                .map(|j| push.s as f64 * (cos_sim[i * c + j] as f64 - if j == lbl { push.margin as f64 } else { 0.0 }))
+                .collect();
+            let mx_ce = logits_ce.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let lse_ce = mx_ce + logits_ce.iter().map(|&v| (v - mx_ce).exp()).sum::<f64>().ln();
+
+            let mut loss_ce = 0.0f64;
+            for j in 0..c {
+                let tgt = if j == lbl {
+                    1.0 - smooth as f64 + smooth as f64 / c as f64
+                } else {
+                    smooth as f64 / c as f64
+                };
+                let log_p = logits_ce[j] - lse_ce;
+                let p = log_p.exp();
+                loss_ce += -ce_w * tgt * log_p;
+                exp_dcos[i * c + j] = ((p - tgt) * (ce_w * push.s as f64 / total_batch as f64)) as f32;
+            }
+
+            let mut loss_kl = 0.0f64;
+            if do_kl {
+                let inv_t = 1.0 / push.kl_temp as f64;
+                let lt: Vec<f64> = (0..c).map(|j| teacher_logits[i * c + j] as f64 * inv_t).collect();
+                let ls: Vec<f64> = (0..c).map(|j| push.s as f64 * cos_sim[i * c + j] as f64 * inv_t).collect();
+                let mx_t = lt.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let mx_s = ls.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                let lse_t = mx_t + lt.iter().map(|&v| (v - mx_t).exp()).sum::<f64>().ln();
+                let lse_s = mx_s + ls.iter().map(|&v| (v - mx_s).exp()).sum::<f64>().ln();
+                for j in 0..c {
+                    let log_pt = lt[j] - lse_t;
+                    let pt = log_pt.exp();
+                    let log_ps = ls[j] - lse_s;
+                    let ps = log_ps.exp();
+                    loss_kl += kl_alpha as f64 * (push.kl_temp as f64).powi(2) * pt * (log_pt - log_ps);
+                    exp_dcos[i * c + j] += ((ps - pt) * (kl_alpha as f64 * push.kl_temp as f64 * push.s as f64 / total_batch as f64)) as f32;
+                }
+            }
+            exp_loss[i] = (loss_ce + loss_kl) as f32;
+        }
+
+        let loss_err = max_abs_err(&got_loss, &exp_loss);
+        let dcos_err = max_abs_err(&got_dcos, &exp_dcos);
+        assert!(loss_err < 1e-4, "cosface_kl (alpha={}) loss err={}", kl_alpha, loss_err);
+        assert!(dcos_err < 1e-5, "cosface_kl (alpha={}) d_cos err={}", kl_alpha, dcos_err);
+    }
+}
+
+fn f32_trunc_f16(v: f32) -> f32 {
+    let bits = v.to_bits();
+    let sign = (bits >> 16) & 0x8000;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let frac = bits & 0x007f_ffff;
+    let h: u16 = if exp <= 0 {
+        if exp < -10 {
+            sign as u16
+        } else {
+            let m = (frac | 0x0080_0000) >> (1 - exp);
+            (sign | (m >> 13)) as u16
+        }
+    } else if exp >= 31 {
+        (sign | 0x7c00) as u16
+    } else {
+        (sign | ((exp as u32) << 10) | (frac >> 13)) as u16
+    };
+    f16_to_f32(h)
+}
+
+#[test]
+fn test_q8_ste_quant_parity() {
+    let ctx = VkCtx::new(-1, 0, true).expect("vkh_create failed");
+    let mut shaders = ShaderLib::load(&ctx, &repo_root()).unwrap();
+    let mut seed = 303u64;
+    let (rows, cols) = (8usize, 150usize);
+    let mut w: Vec<f32> = (0..rows * cols).map(|_| lcg_f32(&mut seed)).collect();
+    // Zero out block 1 of row 0 to test zero-block handling.
+    for c in 64..128 {
+        w[c] = 0.0;
+    }
+
+    let w_buf = ctx.alloc_slice(&w, "test.q8_w").unwrap();
+    let wq_buf = ctx.alloc_zeros((rows * cols * 4) as u64, "test.q8_wq").unwrap();
+
+    let cmd = ctx.cmd().unwrap();
+    cmd.begin(false).unwrap();
+    record_q8_ste_quant(&cmd, &mut shaders, &w_buf, &wq_buf, rows as u32, cols as u32).unwrap();
+    cmd.end().unwrap();
+    cmd.submit(true).unwrap();
+
+    let got: Vec<f32> = wq_buf.read_vec(0, rows * cols).unwrap();
+    let nb = (cols + 63) / 64;
+    for r in 0..rows {
+        for blk in 0..nb {
+            let c0 = blk * 64;
+            let c1 = (c0 + 64).min(cols);
+            let mut amax = 0.0f32;
+            for c in c0..c1 {
+                amax = amax.max(w[r * cols + c].abs());
+            }
+            let sc_rte = f32_round_f16(amax / 127.0);
+            let sc_rtz = f32_trunc_f16(amax / 127.0);
+            let eval_blk = |scale: f32| -> f32 {
+                let mut max_d = 0.0f32;
+                for c in c0..c1 {
+                    let idx = r * cols + c;
+                    let exp = if scale == 0.0 {
+                        0.0
+                    } else {
+                        (w[idx] / scale).round_ties_even().clamp(-127.0, 127.0) * scale
+                    };
+                    max_d = max_d.max((got[idx] - exp).abs());
+                }
+                max_d
+            };
+            let err = eval_blk(sc_rte).min(eval_blk(sc_rtz));
+            assert!(err < 1e-6, "q8_ste_quant mismatch at row={} blk={}: err={}", r, blk, err);
+        }
+    }
+}
+
+#[test]
+fn test_ema_update_parity() {
+    let ctx = VkCtx::new(-1, 0, true).expect("vkh_create failed");
+    let mut shaders = ShaderLib::load(&ctx, &repo_root()).unwrap();
+    let mut seed = 404u64;
+    let n = 1029usize;
+    let decay = 0.995f32;
+    let shadow: Vec<f32> = (0..n).map(|_| lcg_f32(&mut seed)).collect();
+    let param: Vec<f32> = (0..n).map(|_| lcg_f32(&mut seed)).collect();
+
+    let shadow_buf = ctx.alloc_slice(&shadow, "test.ema_shadow").unwrap();
+    let param_buf = ctx.alloc_slice(&param, "test.ema_param").unwrap();
+
+    let cmd = ctx.cmd().unwrap();
+    cmd.begin(false).unwrap();
+    record_ema_update(&cmd, &mut shaders, &shadow_buf, &param_buf, n as u32, decay).unwrap();
+    cmd.end().unwrap();
+    cmd.submit(true).unwrap();
+
+    let got: Vec<f32> = shadow_buf.read_vec(0, n).unwrap();
+    let expected: Vec<f32> = shadow
+        .iter()
+        .zip(param.iter())
+        .map(|(&s, &p)| decay * s + (1.0 - decay) * p)
+        .collect();
+    let err = max_abs_err(&got, &expected);
+    assert!(err < 1e-6, "ema_update max_abs_err={}", err);
+}
+
+#[test]
+fn test_attn_mha_bidir_parity() {
+    let ctx = VkCtx::new(-1, 0, true).expect("vkh_create failed");
+    let mut shaders = ShaderLib::load(&ctx, &repo_root()).unwrap();
+    let mut seed = 505u64;
+    let (b, s, h, d) = (8usize, 17usize, 6usize, 32usize);
+    let scale = 1.0f32 / (d as f32).sqrt();
+    let bshd = b * s * h * d;
+    let bhss = b * h * s * s;
+
+    let q: Vec<f32> = (0..bshd).map(|_| lcg_f32(&mut seed)).collect();
+    let k: Vec<f32> = (0..bshd).map(|_| lcg_f32(&mut seed)).collect();
+    let v: Vec<f32> = (0..bshd).map(|_| lcg_f32(&mut seed)).collect();
+    let d_o: Vec<f32> = (0..bshd).map(|_| lcg_f32(&mut seed)).collect();
+
+    let q_buf = ctx.alloc_slice(&q, "test.att_q").unwrap();
+    let k_buf = ctx.alloc_slice(&k, "test.att_k").unwrap();
+    let v_buf = ctx.alloc_slice(&v, "test.att_v").unwrap();
+    let o_buf = ctx.alloc_zeros((bshd * 4) as u64, "test.att_o").unwrap();
+    let p_buf = ctx.alloc_zeros((bhss * 4) as u64, "test.att_p").unwrap();
+    let do_buf = ctx.alloc_slice(&d_o, "test.att_do").unwrap();
+    let dq_buf = ctx.alloc_zeros((bshd * 4) as u64, "test.att_dq").unwrap();
+    let dk_buf = ctx.alloc_zeros((bshd * 4) as u64, "test.att_dk").unwrap();
+    let dv_buf = ctx.alloc_zeros((bshd * 4) as u64, "test.att_dv").unwrap();
+
+    let cmd = ctx.cmd().unwrap();
+    cmd.begin(false).unwrap();
+    record_attn_mha_bidir_fwd(&cmd, &mut shaders, &q_buf, &k_buf, &v_buf, &o_buf, &p_buf, b as u32, s as u32, h as u32, d as u32, scale).unwrap();
+    cmd.barrier().unwrap();
+    record_attn_mha_bidir_bw(&cmd, &mut shaders, &q_buf, &k_buf, &v_buf, &p_buf, &do_buf, &dq_buf, &dk_buf, &dv_buf, b as u32, s as u32, h as u32, d as u32, scale).unwrap();
+    cmd.end().unwrap();
+    cmd.submit(true).unwrap();
+
+    let got_o: Vec<f32> = o_buf.read_vec(0, bshd).unwrap();
+    let got_p: Vec<f32> = p_buf.read_vec(0, bhss).unwrap();
+    let got_dq: Vec<f32> = dq_buf.read_vec(0, bshd).unwrap();
+    let got_dk: Vec<f32> = dk_buf.read_vec(0, bshd).unwrap();
+    let got_dv: Vec<f32> = dv_buf.read_vec(0, bshd).unwrap();
+
+    let idx = |bi: usize, si: usize, hi: usize, di: usize| ((bi * s + si) * h + hi) * d + di;
+    let mut exp_o = vec![0.0f32; bshd];
+    let mut exp_p = vec![0.0f32; bhss];
+    let mut exp_dq = vec![0.0f32; bshd];
+    let mut exp_dk = vec![0.0f32; bshd];
+    let mut exp_dv = vec![0.0f32; bshd];
+
+    for bi in 0..b {
+        for hi in 0..h {
+            let mut p_mat = vec![0.0f64; s * s];
+            for qi in 0..s {
+                let mut scores = vec![0.0f64; s];
+                let mut mx = f64::NEG_INFINITY;
+                for ki in 0..s {
+                    let mut dot = 0.0f64;
+                    for di in 0..d {
+                        dot += q[idx(bi, qi, hi, di)] as f64 * k[idx(bi, ki, hi, di)] as f64;
+                    }
+                    scores[ki] = dot * scale as f64;
+                    mx = mx.max(scores[ki]);
+                }
+                let se: f64 = scores.iter().map(|&sc| (sc - mx).exp()).sum();
+                for ki in 0..s {
+                    let pv = (scores[ki] - mx).exp() / se;
+                    p_mat[qi * s + ki] = pv;
+                    exp_p[((bi * h + hi) * s + qi) * s + ki] = pv as f32;
+                }
+                for di in 0..d {
+                    let mut acc = 0.0f64;
+                    for ki in 0..s {
+                        acc += p_mat[qi * s + ki] * v[idx(bi, ki, hi, di)] as f64;
+                    }
+                    exp_o[idx(bi, qi, hi, di)] = acc as f32;
+                }
+            }
+            let mut ds_mat = vec![0.0f64; s * s];
+            for qi in 0..s {
+                let mut dp = vec![0.0f64; s];
+                let mut dot_p_dp = 0.0f64;
+                for ki in 0..s {
+                    let mut acc = 0.0f64;
+                    for di in 0..d {
+                        acc += d_o[idx(bi, qi, hi, di)] as f64 * v[idx(bi, ki, hi, di)] as f64;
+                    }
+                    dp[ki] = acc;
+                    dot_p_dp += p_mat[qi * s + ki] * acc;
+                }
+                for ki in 0..s {
+                    ds_mat[qi * s + ki] = p_mat[qi * s + ki] * (dp[ki] - dot_p_dp) * scale as f64;
+                }
+                for di in 0..d {
+                    let mut acc = 0.0f64;
+                    for ki in 0..s {
+                        acc += ds_mat[qi * s + ki] * k[idx(bi, ki, hi, di)] as f64;
+                    }
+                    exp_dq[idx(bi, qi, hi, di)] = acc as f32;
+                }
+            }
+            for ki in 0..s {
+                for di in 0..d {
+                    let mut dk = 0.0f64;
+                    let mut dv = 0.0f64;
+                    for qi in 0..s {
+                        dk += ds_mat[qi * s + ki] * q[idx(bi, qi, hi, di)] as f64;
+                        dv += p_mat[qi * s + ki] * d_o[idx(bi, qi, hi, di)] as f64;
+                    }
+                    exp_dk[idx(bi, ki, hi, di)] = dk as f32;
+                    exp_dv[idx(bi, ki, hi, di)] = dv as f32;
+                }
+            }
+        }
+    }
+
+    assert!(max_abs_err(&got_o, &exp_o) < 1e-5, "bidir_fwd O err={}", max_abs_err(&got_o, &exp_o));
+    assert!(max_abs_err(&got_p, &exp_p) < 1e-5, "bidir_fwd P err={}", max_abs_err(&got_p, &exp_p));
+    assert!(max_abs_err(&got_dq, &exp_dq) < 1e-5, "bidir_bw dQ err={}", max_abs_err(&got_dq, &exp_dq));
+    assert!(max_abs_err(&got_dk, &exp_dk) < 1e-5, "bidir_bw dK err={}", max_abs_err(&got_dk, &exp_dk));
+    assert!(max_abs_err(&got_dv, &exp_dv) < 1e-5, "bidir_bw dV err={}", max_abs_err(&got_dv, &exp_dv));
+}
+
+#[test]
+fn test_attn_mha_cls_parity() {
+    let ctx = VkCtx::new(-1, 0, true).expect("vkh_create failed");
+    let mut shaders = ShaderLib::load(&ctx, &repo_root()).unwrap();
+    let mut seed = 606u64;
+    let (b, s, h, d) = (8usize, 17usize, 6usize, 32usize);
+    let scale = 1.0f32 / (d as f32).sqrt();
+    let bhd = b * h * d;
+    let bshd = b * s * h * d;
+    let bhs = b * h * s;
+
+    let q_cls: Vec<f32> = (0..bhd).map(|_| lcg_f32(&mut seed)).collect();
+    let k: Vec<f32> = (0..bshd).map(|_| lcg_f32(&mut seed)).collect();
+    let v: Vec<f32> = (0..bshd).map(|_| lcg_f32(&mut seed)).collect();
+    let d_o_cls: Vec<f32> = (0..bhd).map(|_| lcg_f32(&mut seed)).collect();
+
+    let qc_buf = ctx.alloc_slice(&q_cls, "test.cls_q").unwrap();
+    let k_buf = ctx.alloc_slice(&k, "test.cls_k").unwrap();
+    let v_buf = ctx.alloc_slice(&v, "test.cls_v").unwrap();
+    let oc_buf = ctx.alloc_zeros((bhd * 4) as u64, "test.cls_o").unwrap();
+    let pc_buf = ctx.alloc_zeros((bhs * 4) as u64, "test.cls_p").unwrap();
+    let doc_buf = ctx.alloc_slice(&d_o_cls, "test.cls_do").unwrap();
+    let dqc_buf = ctx.alloc_zeros((bhd * 4) as u64, "test.cls_dq").unwrap();
+    let dk_buf = ctx.alloc_zeros((bshd * 4) as u64, "test.cls_dk").unwrap();
+    let dv_buf = ctx.alloc_zeros((bshd * 4) as u64, "test.cls_dv").unwrap();
+
+    let cmd = ctx.cmd().unwrap();
+    cmd.begin(false).unwrap();
+    record_attn_mha_cls_fwd(&cmd, &mut shaders, &qc_buf, &k_buf, &v_buf, &oc_buf, &pc_buf, b as u32, s as u32, h as u32, d as u32, scale).unwrap();
+    cmd.barrier().unwrap();
+    record_attn_mha_cls_bw(&cmd, &mut shaders, &qc_buf, &k_buf, &v_buf, &pc_buf, &doc_buf, &dqc_buf, &dk_buf, &dv_buf, b as u32, s as u32, h as u32, d as u32, scale).unwrap();
+    cmd.end().unwrap();
+    cmd.submit(true).unwrap();
+
+    let got_o: Vec<f32> = oc_buf.read_vec(0, bhd).unwrap();
+    let got_p: Vec<f32> = pc_buf.read_vec(0, bhs).unwrap();
+    let got_dq: Vec<f32> = dqc_buf.read_vec(0, bhd).unwrap();
+    let got_dk: Vec<f32> = dk_buf.read_vec(0, bshd).unwrap();
+    let got_dv: Vec<f32> = dv_buf.read_vec(0, bshd).unwrap();
+
+    let idx = |bi: usize, si: usize, hi: usize, di: usize| ((bi * s + si) * h + hi) * d + di;
+    let idxc = |bi: usize, hi: usize, di: usize| (bi * h + hi) * d + di;
+    let mut exp_o = vec![0.0f32; bhd];
+    let mut exp_p = vec![0.0f32; bhs];
+    let mut exp_dq = vec![0.0f32; bhd];
+    let mut exp_dk = vec![0.0f32; bshd];
+    let mut exp_dv = vec![0.0f32; bshd];
+
+    for bi in 0..b {
+        for hi in 0..h {
+            let mut scores = vec![0.0f64; s];
+            let mut mx = f64::NEG_INFINITY;
+            for ki in 0..s {
+                let mut dot = 0.0f64;
+                for di in 0..d {
+                    dot += q_cls[idxc(bi, hi, di)] as f64 * k[idx(bi, ki, hi, di)] as f64;
+                }
+                scores[ki] = dot * scale as f64;
+                mx = mx.max(scores[ki]);
+            }
+            let se: f64 = scores.iter().map(|&sc| (sc - mx).exp()).sum();
+            let mut pv = vec![0.0f64; s];
+            for ki in 0..s {
+                pv[ki] = (scores[ki] - mx).exp() / se;
+                exp_p[(bi * h + hi) * s + ki] = pv[ki] as f32;
+            }
+            for di in 0..d {
+                let mut acc = 0.0f64;
+                for ki in 0..s {
+                    acc += pv[ki] * v[idx(bi, ki, hi, di)] as f64;
+                }
+                exp_o[idxc(bi, hi, di)] = acc as f32;
+            }
+            let mut dp = vec![0.0f64; s];
+            let mut dot_p_dp = 0.0f64;
+            for ki in 0..s {
+                let mut acc = 0.0f64;
+                for di in 0..d {
+                    acc += d_o_cls[idxc(bi, hi, di)] as f64 * v[idx(bi, ki, hi, di)] as f64;
+                }
+                dp[ki] = acc;
+                dot_p_dp += pv[ki] * acc;
+            }
+            let mut ds = vec![0.0f64; s];
+            for ki in 0..s {
+                ds[ki] = pv[ki] * (dp[ki] - dot_p_dp) * scale as f64;
+            }
+            for di in 0..d {
+                let mut dq = 0.0f64;
+                for ki in 0..s {
+                    dq += ds[ki] * k[idx(bi, ki, hi, di)] as f64;
+                }
+                exp_dq[idxc(bi, hi, di)] = dq as f32;
+            }
+            for ki in 0..s {
+                for di in 0..d {
+                    exp_dk[idx(bi, ki, hi, di)] = (ds[ki] * q_cls[idxc(bi, hi, di)] as f64) as f32;
+                    exp_dv[idx(bi, ki, hi, di)] = (pv[ki] * d_o_cls[idxc(bi, hi, di)] as f64) as f32;
+                }
+            }
+        }
+    }
+
+    assert!(max_abs_err(&got_o, &exp_o) < 1e-5, "cls_fwd O err={}", max_abs_err(&got_o, &exp_o));
+    assert!(max_abs_err(&got_p, &exp_p) < 1e-5, "cls_fwd P err={}", max_abs_err(&got_p, &exp_p));
+    assert!(max_abs_err(&got_dq, &exp_dq) < 1e-5, "cls_bw dQ err={}", max_abs_err(&got_dq, &exp_dq));
+    assert!(max_abs_err(&got_dk, &exp_dk) < 1e-5, "cls_bw dK err={}", max_abs_err(&got_dk, &exp_dk));
+    assert!(max_abs_err(&got_dv, &exp_dv) < 1e-5, "cls_bw dV err={}", max_abs_err(&got_dv, &exp_dv));
 }

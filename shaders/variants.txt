@@ -368,3 +368,17 @@ attn_gqa_decode|attn_gqa_decode.comp|6|28|
 attn_gqa_decode_batch|attn_gqa_decode_batch.comp|6|32|
 attn_gqa_prefill|attn_gqa_prefill.comp|6|32|
 argmax_batch|argmax_batch.comp|2|4|
+l2norm_fwd|l2norm.comp|3|12|
+l2norm_bw|l2norm.comp|4|12|BW=1
+cosface_kl_fwbw|cosface_kl.comp|6|32|
+q8_ste_quant|q8_ste_quant.comp|2|16|
+ema_update|ema_update.comp|2|8|
+attn_mha_bidir_fwd|attn_mha_bidir.comp|5|20|FWD=1
+attn_mha_bidir_bw|attn_mha_bidir.comp|8|20|BW=1
+attn_mha_cls_fwd|attn_mha_bidir.comp|5|20|CLS_FWD=1
+attn_mha_cls_bw|attn_mha_bidir.comp|8|20|CLS_BW=1
+ocr_tok_fwd|ocr_tok.comp|4|16|TOK_FWD=1
+ocr_tok_bw_emb|ocr_tok.comp|2|16|TOK_BW_EMB=1
+ocr_tok_bw_pos|ocr_tok.comp|3|16|TOK_BW_POS=1
+ocr_cls_extract|ocr_tok.comp|2|16|CLS_EXTRACT=1
+ocr_cls_scatter_add|ocr_tok.comp|2|16|CLS_SCATTER_ADD=1

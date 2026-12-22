@@ -150,6 +150,53 @@ pub struct PeakPush {
     pub yi: i32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct L2NormPush {
+    pub n: u32,
+    pub d: u32,
+    pub eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CosFaceKlPush {
+    pub b: u32,
+    pub c: u32,
+    pub total_batch: u32,
+    pub s: f32,
+    pub margin: f32,
+    pub smooth: f32,
+    pub kl_alpha: f32,
+    pub kl_temp: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Q8SteQuantPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub nb: u32,
+    pub pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct EmaUpdatePush {
+    pub n: u32,
+    pub decay: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AttnMhaBidirPush {
+    pub b: u32,
+    pub s: u32,
+    pub h: u32,
+    pub d: u32,
+    pub attn_scale: f32,
+}
+
 pub fn sumsq_groups(n: u32) -> u32 {
     ceil_div(n, 256).min(64)
 }
@@ -360,4 +407,166 @@ pub fn record_axpy(
     let pipe = shaders.get("axpy")?;
     let push = AxpyPush { n, a };
     cmd.dispatch(pipe, &[x, y], None, Some(&push), ceil_div(n, 256), 1, 1)
+}
+
+pub fn record_l2norm_fwd(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    x: &VkBuf<'_>,
+    x_norm: &VkBuf<'_>,
+    inv_norm: &VkBuf<'_>,
+    n: u32,
+    d: u32,
+    eps: f32,
+) -> Result<(), String> {
+    let pipe = shaders.get("l2norm_fwd")?;
+    let push = L2NormPush { n, d, eps };
+    cmd.dispatch(pipe, &[x, x_norm, inv_norm], None, Some(&push), n, 1, 1)
+}
+
+pub fn record_l2norm_bw(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    g_norm: &VkBuf<'_>,
+    x_norm: &VkBuf<'_>,
+    inv_norm: &VkBuf<'_>,
+    d_x: &VkBuf<'_>,
+    n: u32,
+    d: u32,
+) -> Result<(), String> {
+    let pipe = shaders.get("l2norm_bw")?;
+    let push = L2NormPush { n, d, eps: 0.0 };
+    cmd.dispatch(pipe, &[g_norm, x_norm, inv_norm, d_x], None, Some(&push), n, 1, 1)
+}
+
+pub fn record_cosface_kl_fwbw(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    cos_sim: &VkBuf<'_>,
+    teacher_logits: &VkBuf<'_>,
+    labels: &VkBuf<'_>,
+    use_kl: &VkBuf<'_>,
+    d_cos: &VkBuf<'_>,
+    loss: &VkBuf<'_>,
+    push: CosFaceKlPush,
+) -> Result<(), String> {
+    let pipe = shaders.get("cosface_kl_fwbw")?;
+    cmd.dispatch(
+        pipe,
+        &[cos_sim, teacher_logits, labels, use_kl, d_cos, loss],
+        None,
+        Some(&push),
+        push.b,
+        1,
+        1,
+    )
+}
+
+pub fn record_q8_ste_quant(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    w: &VkBuf<'_>,
+    w_q: &VkBuf<'_>,
+    rows: u32,
+    cols: u32,
+) -> Result<(), String> {
+    let pipe = shaders.get("q8_ste_quant")?;
+    let nb = ceil_div(cols, 64);
+    let push = Q8SteQuantPush { rows, cols, nb, pad: 0 };
+    cmd.dispatch(pipe, &[w, w_q], None, Some(&push), nb, rows, 1)
+}
+
+pub fn record_ema_update(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    shadow: &VkBuf<'_>,
+    param: &VkBuf<'_>,
+    n: u32,
+    decay: f32,
+) -> Result<(), String> {
+    let pipe = shaders.get("ema_update")?;
+    let push = EmaUpdatePush { n, decay };
+    cmd.dispatch(pipe, &[shadow, param], None, Some(&push), ceil_div(n, 256), 1, 1)
+}
+
+pub fn record_attn_mha_bidir_fwd(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    q: &VkBuf<'_>,
+    k: &VkBuf<'_>,
+    v: &VkBuf<'_>,
+    o: &VkBuf<'_>,
+    p: &VkBuf<'_>,
+    b: u32,
+    s: u32,
+    h: u32,
+    d: u32,
+    attn_scale: f32,
+) -> Result<(), String> {
+    let pipe = shaders.get("attn_mha_bidir_fwd")?;
+    let push = AttnMhaBidirPush { b, s, h, d, attn_scale };
+    cmd.dispatch(pipe, &[q, k, v, o, p], None, Some(&push), h, b, 1)
+}
+
+pub fn record_attn_mha_bidir_bw(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    q: &VkBuf<'_>,
+    k: &VkBuf<'_>,
+    v: &VkBuf<'_>,
+    p: &VkBuf<'_>,
+    d_o: &VkBuf<'_>,
+    d_q: &VkBuf<'_>,
+    d_k: &VkBuf<'_>,
+    d_v: &VkBuf<'_>,
+    b: u32,
+    s: u32,
+    h: u32,
+    d: u32,
+    attn_scale: f32,
+) -> Result<(), String> {
+    let pipe = shaders.get("attn_mha_bidir_bw")?;
+    let push = AttnMhaBidirPush { b, s, h, d, attn_scale };
+    cmd.dispatch(pipe, &[q, k, v, p, d_o, d_q, d_k, d_v], None, Some(&push), h, b, 1)
+}
+
+pub fn record_attn_mha_cls_fwd(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    q_cls: &VkBuf<'_>,
+    k: &VkBuf<'_>,
+    v: &VkBuf<'_>,
+    o_cls: &VkBuf<'_>,
+    p_cls: &VkBuf<'_>,
+    b: u32,
+    s: u32,
+    h: u32,
+    d: u32,
+    attn_scale: f32,
+) -> Result<(), String> {
+    let pipe = shaders.get("attn_mha_cls_fwd")?;
+    let push = AttnMhaBidirPush { b, s, h, d, attn_scale };
+    cmd.dispatch(pipe, &[q_cls, k, v, o_cls, p_cls], None, Some(&push), h, b, 1)
+}
+
+pub fn record_attn_mha_cls_bw(
+    cmd: &VkCmd<'_>,
+    shaders: &mut ShaderLib<'_>,
+    q_cls: &VkBuf<'_>,
+    k: &VkBuf<'_>,
+    v: &VkBuf<'_>,
+    p_cls: &VkBuf<'_>,
+    d_o_cls: &VkBuf<'_>,
+    d_q_cls: &VkBuf<'_>,
+    d_k: &VkBuf<'_>,
+    d_v: &VkBuf<'_>,
+    b: u32,
+    s: u32,
+    h: u32,
+    d: u32,
+    attn_scale: f32,
+) -> Result<(), String> {
+    let pipe = shaders.get("attn_mha_cls_bw")?;
+    let push = AttnMhaBidirPush { b, s, h, d, attn_scale };
+    cmd.dispatch(pipe, &[q_cls, k, v, p_cls, d_o_cls, d_q_cls, d_k, d_v], None, Some(&push), h, b, 1)
 }

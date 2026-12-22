@@ -1,0 +1,73 @@
+#version 450
+// Per-row L2 normalization forward and backward.
+// l2norm_fwd: x[N, D] -> x_norm[N, D], inv_norm[N]
+// l2norm_bw:  g_norm[N, D], x_norm[N, D], inv_norm[N] -> d_x[N, D]
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+#ifdef BW
+layout(std430, binding = 0) readonly buffer GNorm { float g_norm[]; };
+layout(std430, binding = 1) readonly buffer XNorm { float x_norm[]; };
+layout(std430, binding = 2) readonly buffer InvNorm { float inv_norm[]; };
+layout(std430, binding = 3) writeonly buffer DX { float d_x[]; };
+#else
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer XNorm { float x_norm[]; };
+layout(std430, binding = 2) writeonly buffer InvNorm { float inv_norm[]; };
+#endif
+
+layout(push_constant) uniform P {
+    uint N;
+    uint D;
+    float eps;
+} pc;
+
+shared float sh[256];
+
+float group_sum(float v)
+{
+    uint tid = gl_LocalInvocationID.x;
+    sh[tid] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        barrier();
+    }
+    float res = sh[0];
+    barrier();
+    return res;
+}
+
+void main()
+{
+    uint r = gl_WorkGroupID.x;
+    if (r >= pc.N) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = r * pc.D;
+
+#ifdef BW
+    float dot_acc = 0.0;
+    for (uint j = tid; j < pc.D; j += 256u) {
+        dot_acc += g_norm[base + j] * x_norm[base + j];
+    }
+    float dot_gx = group_sum(dot_acc);
+    float inv_n = inv_norm[r];
+    for (uint j = tid; j < pc.D; j += 256u) {
+        d_x[base + j] = inv_n * (g_norm[base + j] - dot_gx * x_norm[base + j]);
+    }
+#else
+    float ss = 0.0;
+    for (uint j = tid; j < pc.D; j += 256u) {
+        float v = x[base + j];
+        ss += v * v;
+    }
+    float norm = sqrt(group_sum(ss));
+    float inv_n = 1.0 / max(norm, pc.eps);
+    if (tid == 0u) inv_norm[r] = inv_n;
+    for (uint j = tid; j < pc.D; j += 256u) {
+        x_norm[base + j] = x[base + j] * inv_n;
+    }
+#endif
+}

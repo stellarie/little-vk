@@ -1,0 +1,428 @@
+#version 450
+// Dedicated small-S (S <= 128, D <= 64) bidirectional multi-head attention & CLS cross-attention.
+// Grid: (H, B, 1), local_size_x = 128 (1 workgroup per (b, h)).
+// Layout: Q, K, V, O, dQ, dK, dV, dO are [B, S, H, D]; Q_cls, O_cls, dQ_cls, dO_cls are [B, H, D].
+// P is [B, H, S, S]; P_cls is [B, H, S].
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 128) in;
+
+#if defined(FWD)
+layout(std430, binding = 0) readonly buffer QB { float Q[]; };
+layout(std430, binding = 1) readonly buffer KB { float K[]; };
+layout(std430, binding = 2) readonly buffer VB { float V[]; };
+layout(std430, binding = 3) writeonly buffer OB { float O[]; };
+layout(std430, binding = 4) writeonly buffer PB { float P[]; };
+#elif defined(BW)
+layout(std430, binding = 0) readonly buffer QB { float Q[]; };
+layout(std430, binding = 1) readonly buffer KB { float K[]; };
+layout(std430, binding = 2) readonly buffer VB { float V[]; };
+layout(std430, binding = 3) readonly buffer PB { float P[]; };
+layout(std430, binding = 4) readonly buffer DOB { float dO[]; };
+layout(std430, binding = 5) writeonly buffer DQB { float dQ[]; };
+layout(std430, binding = 6) writeonly buffer DKB { float dK[]; };
+layout(std430, binding = 7) writeonly buffer DVB { float dV[]; };
+#elif defined(CLS_FWD)
+layout(std430, binding = 0) readonly buffer QCB { float Q_cls[]; };
+layout(std430, binding = 1) readonly buffer KB { float K[]; };
+layout(std430, binding = 2) readonly buffer VB { float V[]; };
+layout(std430, binding = 3) writeonly buffer OCB { float O_cls[]; };
+layout(std430, binding = 4) writeonly buffer PCB { float P_cls[]; };
+#elif defined(CLS_BW)
+layout(std430, binding = 0) readonly buffer QCB { float Q_cls[]; };
+layout(std430, binding = 1) readonly buffer KB { float K[]; };
+layout(std430, binding = 2) readonly buffer VB { float V[]; };
+layout(std430, binding = 3) readonly buffer PCB { float P_cls[]; };
+layout(std430, binding = 4) readonly buffer DOCB { float dO_cls[]; };
+layout(std430, binding = 5) writeonly buffer DQCB { float dQ_cls[]; };
+layout(std430, binding = 6) writeonly buffer DKB { float dK[]; };
+layout(std430, binding = 7) writeonly buffer DVB { float dV[]; };
+#endif
+
+layout(push_constant) uniform PC {
+    uint B;
+    uint S;
+    uint H;
+    uint D;
+    float attn_scale;
+} pc;
+
+uint idx_bshd(uint b, uint s, uint h, uint d)
+{
+    return ((b * pc.S + s) * pc.H + h) * pc.D + d;
+}
+
+uint idx_bhd(uint b, uint h, uint d)
+{
+    return (b * pc.H + h) * pc.D + d;
+}
+
+#if defined(FWD)
+shared float sTile[32 * 64];
+
+void main()
+{
+    uint h = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (h >= pc.H || b >= pc.B) return;
+
+    float q_vec[64];
+    if (tid < pc.S) {
+        uint q_base = idx_bshd(b, tid, h, 0u);
+        for (uint d = 0u; d < pc.D; d++) {
+            q_vec[d] = Q[q_base + d];
+        }
+    }
+
+    float scores[128];
+    float mx = -3.4e38;
+    for (uint k0 = 0u; k0 < pc.S; k0 += 32u) {
+        uint chunk = min(32u, pc.S - k0);
+        if (tid < chunk) {
+            uint base = idx_bshd(b, k0 + tid, h, 0u);
+            for (uint d = 0u; d < pc.D; d++) {
+                sTile[tid * 64u + d] = K[base + d];
+            }
+        }
+        barrier();
+        if (tid < pc.S) {
+            for (uint j = 0u; j < chunk; j++) {
+                float dot_qk = 0.0;
+                for (uint d = 0u; d < pc.D; d++) {
+                    dot_qk += q_vec[d] * sTile[j * 64u + d];
+                }
+                float sc = dot_qk * pc.attn_scale;
+                scores[k0 + j] = sc;
+                mx = max(mx, sc);
+            }
+        }
+        barrier();
+    }
+
+    if (tid < pc.S) {
+        float se = 0.0;
+        for (uint k = 0u; k < pc.S; k++) {
+            scores[k] = exp(scores[k] - mx);
+            se += scores[k];
+        }
+        float inv_se = 1.0 / se;
+        uint p_base = ((b * pc.H + h) * pc.S + tid) * pc.S;
+        for (uint k = 0u; k < pc.S; k++) {
+            scores[k] *= inv_se;
+            P[p_base + k] = scores[k];
+        }
+    }
+
+    float o_vec[64];
+    for (uint d = 0u; d < pc.D; d++) o_vec[d] = 0.0;
+
+    for (uint k0 = 0u; k0 < pc.S; k0 += 32u) {
+        uint chunk = min(32u, pc.S - k0);
+        if (tid < chunk) {
+            uint base = idx_bshd(b, k0 + tid, h, 0u);
+            for (uint d = 0u; d < pc.D; d++) {
+                sTile[tid * 64u + d] = V[base + d];
+            }
+        }
+        barrier();
+        if (tid < pc.S) {
+            for (uint j = 0u; j < chunk; j++) {
+                float p = scores[k0 + j];
+                for (uint d = 0u; d < pc.D; d++) {
+                    o_vec[d] += p * sTile[j * 64u + d];
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (tid < pc.S) {
+        uint o_base = idx_bshd(b, tid, h, 0u);
+        for (uint d = 0u; d < pc.D; d++) {
+            O[o_base + d] = o_vec[d];
+        }
+    }
+}
+
+#elif defined(BW)
+shared float sTile[32 * 64];
+shared float sDot[128];
+
+void main()
+{
+    uint h = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (h >= pc.H || b >= pc.B) return;
+
+    // Phase 1: each thread tid < S owns query row tid -> computes dP, dot_p_dp, dS[tid, :], dQ[tid, :]
+    float do_vec[64];
+    if (tid < pc.S) {
+        uint q_base = idx_bshd(b, tid, h, 0u);
+        for (uint d = 0u; d < pc.D; d++) {
+            do_vec[d] = dO[q_base + d];
+        }
+    }
+
+    float dp[128];
+    float dot_p_dp = 0.0;
+    uint p_row_base = ((b * pc.H + h) * pc.S + tid) * pc.S;
+
+    for (uint k0 = 0u; k0 < pc.S; k0 += 32u) {
+        uint chunk = min(32u, pc.S - k0);
+        if (tid < chunk) {
+            uint base = idx_bshd(b, k0 + tid, h, 0u);
+            for (uint d = 0u; d < pc.D; d++) {
+                sTile[tid * 64u + d] = V[base + d];
+            }
+        }
+        barrier();
+        if (tid < pc.S) {
+            for (uint j = 0u; j < chunk; j++) {
+                float acc = 0.0;
+                for (uint d = 0u; d < pc.D; d++) {
+                    acc += do_vec[d] * sTile[j * 64u + d];
+                }
+                dp[k0 + j] = acc;
+                dot_p_dp += P[p_row_base + k0 + j] * acc;
+            }
+        }
+        barrier();
+    }
+
+    if (tid < pc.S) {
+        sDot[tid] = dot_p_dp;
+        for (uint k = 0u; k < pc.S; k++) {
+            dp[k] = P[p_row_base + k] * (dp[k] - dot_p_dp) * pc.attn_scale;
+        }
+    }
+
+    float dq_vec[64];
+    for (uint d = 0u; d < pc.D; d++) dq_vec[d] = 0.0;
+
+    for (uint k0 = 0u; k0 < pc.S; k0 += 32u) {
+        uint chunk = min(32u, pc.S - k0);
+        if (tid < chunk) {
+            uint base = idx_bshd(b, k0 + tid, h, 0u);
+            for (uint d = 0u; d < pc.D; d++) {
+                sTile[tid * 64u + d] = K[base + d];
+            }
+        }
+        barrier();
+        if (tid < pc.S) {
+            for (uint j = 0u; j < chunk; j++) {
+                float ds = dp[k0 + j];
+                for (uint d = 0u; d < pc.D; d++) {
+                    dq_vec[d] += ds * sTile[j * 64u + d];
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (tid < pc.S) {
+        uint q_base = idx_bshd(b, tid, h, 0u);
+        for (uint d = 0u; d < pc.D; d++) {
+            dQ[q_base + d] = dq_vec[d];
+        }
+    }
+
+    // Phase 2: each thread tid < S owns key/value row tid -> computes dK[tid, :], dV[tid, :]
+    float v_vec[64];
+    float dk_vec[64];
+    float dv_vec[64];
+    for (uint d = 0u; d < pc.D; d++) {
+        dk_vec[d] = 0.0;
+        dv_vec[d] = 0.0;
+    }
+    if (tid < pc.S) {
+        uint kv_base = idx_bshd(b, tid, h, 0u);
+        for (uint d = 0u; d < pc.D; d++) {
+            v_vec[d] = V[kv_base + d];
+        }
+    }
+
+    // Accumulate dV and dS_col[q] using tiled dO
+    float ds_col[128];
+    for (uint q0 = 0u; q0 < pc.S; q0 += 32u) {
+        uint chunk = min(32u, pc.S - q0);
+        if (tid < chunk) {
+            uint base = idx_bshd(b, q0 + tid, h, 0u);
+            for (uint d = 0u; d < pc.D; d++) {
+                sTile[tid * 64u + d] = dO[base + d];
+            }
+        }
+        barrier();
+        if (tid < pc.S) {
+            for (uint j = 0u; j < chunk; j++) {
+                uint q = q0 + j;
+                float p_qk = P[((b * pc.H + h) * pc.S + q) * pc.S + tid];
+                float dp_qk = 0.0;
+                for (uint d = 0u; d < pc.D; d++) {
+                    float do_val = sTile[j * 64u + d];
+                    dv_vec[d] += p_qk * do_val;
+                    dp_qk += do_val * v_vec[d];
+                }
+                ds_col[q] = p_qk * (dp_qk - sDot[q]) * pc.attn_scale;
+            }
+        }
+        barrier();
+    }
+
+    // Accumulate dK using tiled Q
+    for (uint q0 = 0u; q0 < pc.S; q0 += 32u) {
+        uint chunk = min(32u, pc.S - q0);
+        if (tid < chunk) {
+            uint base = idx_bshd(b, q0 + tid, h, 0u);
+            for (uint d = 0u; d < pc.D; d++) {
+                sTile[tid * 64u + d] = Q[base + d];
+            }
+        }
+        barrier();
+        if (tid < pc.S) {
+            for (uint j = 0u; j < chunk; j++) {
+                float ds = ds_col[q0 + j];
+                for (uint d = 0u; d < pc.D; d++) {
+                    dk_vec[d] += ds * sTile[j * 64u + d];
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (tid < pc.S) {
+        uint kv_base = idx_bshd(b, tid, h, 0u);
+        for (uint d = 0u; d < pc.D; d++) {
+            dK[kv_base + d] = dk_vec[d];
+            dV[kv_base + d] = dv_vec[d];
+        }
+    }
+}
+
+#elif defined(CLS_FWD)
+shared float sQ[64];
+shared float sP[128];
+shared float sh[128];
+
+void main()
+{
+    uint h = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (h >= pc.H || b >= pc.B) return;
+
+    uint q_base = idx_bhd(b, h, 0u);
+    if (tid < pc.D) {
+        sQ[tid] = Q_cls[q_base + tid];
+    }
+    barrier();
+
+    float sc = -3.4e38;
+    if (tid < pc.S) {
+        uint k_base = idx_bshd(b, tid, h, 0u);
+        float dot_qk = 0.0;
+        for (uint d = 0u; d < pc.D; d++) {
+            dot_qk += sQ[d] * K[k_base + d];
+        }
+        sc = dot_qk * pc.attn_scale;
+    }
+
+    sh[tid] = sc;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) sh[tid] = max(sh[tid], sh[tid + s]);
+        barrier();
+    }
+    float mx = sh[0];
+
+    float e = (tid < pc.S) ? exp(sc - mx) : 0.0;
+    sh[tid] = e;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        barrier();
+    }
+    float se = sh[0];
+
+    if (tid < pc.S) {
+        float p = e / se;
+        sP[tid] = p;
+        P_cls[(b * pc.H + h) * pc.S + tid] = p;
+    }
+    barrier();
+
+    if (tid < pc.D) {
+        float acc = 0.0;
+        for (uint k = 0u; k < pc.S; k++) {
+            acc += sP[k] * V[idx_bshd(b, k, h, tid)];
+        }
+        O_cls[q_base + tid] = acc;
+    }
+}
+
+#elif defined(CLS_BW)
+shared float sQ[64];
+shared float sdO[64];
+shared float sP[128];
+shared float sdS[128];
+shared float sh[128];
+
+void main()
+{
+    uint h = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (h >= pc.H || b >= pc.B) return;
+
+    uint q_base = idx_bhd(b, h, 0u);
+    if (tid < pc.D) {
+        sQ[tid] = Q_cls[q_base + tid];
+        sdO[tid] = dO_cls[q_base + tid];
+    }
+    if (tid < pc.S) {
+        sP[tid] = P_cls[(b * pc.H + h) * pc.S + tid];
+    }
+    barrier();
+
+    float dp = 0.0;
+    if (tid < pc.S) {
+        uint v_base = idx_bshd(b, tid, h, 0u);
+        for (uint d = 0u; d < pc.D; d++) {
+            dp += sdO[d] * V[v_base + d];
+        }
+    }
+
+    sh[tid] = (tid < pc.S) ? (sP[tid] * dp) : 0.0;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        barrier();
+    }
+    float dot_p_dp = sh[0];
+
+    if (tid < pc.S) {
+        sdS[tid] = sP[tid] * (dp - dot_p_dp) * pc.attn_scale;
+    }
+    barrier();
+
+    if (tid < pc.S) {
+        uint k_base = idx_bshd(b, tid, h, 0u);
+        float ds = sdS[tid];
+        float p = sP[tid];
+        for (uint d = 0u; d < pc.D; d++) {
+            dK[k_base + d] = ds * sQ[d];
+            dV[k_base + d] = p * sdO[d];
+        }
+    }
+
+    if (tid < pc.D) {
+        float dq = 0.0;
+        for (uint k = 0u; k < pc.S; k++) {
+            dq += sdS[k] * K[idx_bshd(b, k, h, tid)];
+        }
+        dQ_cls[q_base + tid] = dq;
+    }
+}
+#endif

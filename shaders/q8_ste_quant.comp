@@ -1,0 +1,44 @@
+#version 450
+// Block-wise symmetric per-row Q8 STE fake-quantizer (BLOCK_Q8 = 64, QMAX = 127.0, FP16 scale).
+// Supports in-place or separate output buffer.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer W { float w[]; };
+layout(std430, binding = 1) buffer Wq { float wq[]; };
+
+layout(push_constant) uniform P {
+    uint rows;
+    uint cols;
+    uint nb;
+    uint pad;
+} pc;
+
+shared float sh[64];
+
+void main()
+{
+    uint blk = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.rows) return;
+
+    uint col = blk * 64u + tid;
+    float val = (col < pc.cols) ? w[row * pc.cols + col] : 0.0;
+    sh[tid] = abs(val);
+    barrier();
+
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) sh[tid] = max(sh[tid], sh[tid + s]);
+        barrier();
+    }
+
+    float scale = unpackHalf2x16(packHalf2x16(vec2(sh[0] / 127.0, 0.0))).x;
+    if (col < pc.cols) {
+        wq[row * pc.cols + col] = (scale == 0.0)
+            ? 0.0
+            : clamp(roundEven(val / scale), -127.0, 127.0) * scale;
+    }
+}

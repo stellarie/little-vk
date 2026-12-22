@@ -1,0 +1,106 @@
+#version 450
+// Token assembly/scatter helpers for ViT/RecogniserV2:
+// - TOK_FWD: x0[b, 0, j] = cls[j] + pos[0, j]; x0[b, 1+p, j] = emb[b, p, j] + pos[1+p, j]
+// - TOK_BW:  d_emb[b, p, j] = dx0[b, 1+p, j]; d_pos[s, j] += sum_b dx0[b, s, j]; d_cls[j] += sum_b dx0[b, 0, j]
+// - CLS_EXTRACT:     dst[b, j] = src[b * S, j]
+// - CLS_SCATTER_ADD: dst[b * S, j] += src[b, j]
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+    uint B;
+    uint S;
+    uint H;
+    uint pad;
+} pc;
+
+#if defined(TOK_FWD)
+layout(std430, binding = 0) readonly buffer Emb { float emb[]; };
+layout(std430, binding = 1) readonly buffer Cls { float cls_tok[]; };
+layout(std430, binding = 2) readonly buffer Pos { float pos_emb[]; };
+layout(std430, binding = 3) writeonly buffer X0 { float x0[]; };
+
+void main()
+{
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.B * pc.S * pc.H;
+    if (idx >= total) return;
+    uint j = idx % pc.H;
+    uint rem = idx / pc.H;
+    uint s = rem % pc.S;
+    uint b = rem / pc.S;
+    float v = (s == 0u)
+        ? cls_tok[j]
+        : emb[(b * (pc.S - 1u) + (s - 1u)) * pc.H + j];
+    x0[idx] = v + pos_emb[s * pc.H + j];
+}
+
+#elif defined(TOK_BW_EMB)
+layout(std430, binding = 0) readonly buffer DX0 { float dx0[]; };
+layout(std430, binding = 1) writeonly buffer DEmb { float demb[]; };
+
+void main()
+{
+    uint idx = gl_GlobalInvocationID.x;
+    uint P = pc.S - 1u;
+    uint total = pc.B * P * pc.H;
+    if (idx >= total) return;
+    uint j = idx % pc.H;
+    uint rem = idx / pc.H;
+    uint p = rem % P;
+    uint b = rem / P;
+    demb[idx] = dx0[(b * pc.S + (p + 1u)) * pc.H + j];
+}
+
+#elif defined(TOK_BW_POS)
+layout(std430, binding = 0) readonly buffer DX0 { float dx0[]; };
+layout(std430, binding = 1) buffer DPos { float dpos[]; };
+layout(std430, binding = 2) buffer DCls { float dcls[]; };
+
+void main()
+{
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.S * pc.H;
+    if (idx >= total) return;
+    uint j = idx % pc.H;
+    uint s = idx / pc.H;
+    float acc = 0.0;
+    for (uint b = 0u; b < pc.B; b++) {
+        acc += dx0[(b * pc.S + s) * pc.H + j];
+    }
+    dpos[idx] += acc;
+    if (s == 0u) {
+        dcls[j] += acc;
+    }
+}
+
+#elif defined(CLS_EXTRACT)
+layout(std430, binding = 0) readonly buffer Src { float src[]; };
+layout(std430, binding = 1) writeonly buffer Dst { float dst[]; };
+
+void main()
+{
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.B * pc.H;
+    if (idx >= total) return;
+    uint j = idx % pc.H;
+    uint b = idx / pc.H;
+    dst[idx] = src[(b * pc.S) * pc.H + j];
+}
+
+#elif defined(CLS_SCATTER_ADD)
+layout(std430, binding = 0) readonly buffer Src { float src[]; };
+layout(std430, binding = 1) buffer Dst { float dst[]; };
+
+void main()
+{
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.B * pc.H;
+    if (idx >= total) return;
+    uint j = idx % pc.H;
+    uint b = idx / pc.H;
+    dst[(b * pc.S) * pc.H + j] += src[idx];
+}
+#endif

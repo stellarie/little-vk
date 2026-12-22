@@ -1,0 +1,136 @@
+#version 450
+// Fused CosFace cross-entropy (with label smoothing) + optional KL distillation forward/backward.
+// 1 workgroup per sample b in 0..B.
+// Buffers: cos_sim[B, C], teacher_logits[B, C], labels[B], use_kl[B], d_cos[B, C], loss[B].
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer CosSim { float cos_sim[]; };
+layout(std430, binding = 1) readonly buffer TeacherLogits { float teacher_logits[]; };
+layout(std430, binding = 2) readonly buffer Labels { uint labels[]; };
+layout(std430, binding = 3) readonly buffer UseKl { uint use_kl[]; };
+layout(std430, binding = 4) writeonly buffer DCos { float d_cos[]; };
+layout(std430, binding = 5) writeonly buffer Loss { float loss[]; };
+
+layout(push_constant) uniform P {
+    uint B;
+    uint C;
+    uint total_batch;
+    float s;
+    float margin;
+    float label_smooth;
+    float kl_alpha;
+    float kl_temp;
+} pc;
+
+shared float sh[256];
+
+float group_max(float v)
+{
+    uint tid = gl_LocalInvocationID.x;
+    sh[tid] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sh[tid] = max(sh[tid], sh[tid + s]);
+        barrier();
+    }
+    float res = sh[0];
+    barrier();
+    return res;
+}
+
+float group_sum(float v)
+{
+    uint tid = gl_LocalInvocationID.x;
+    sh[tid] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        barrier();
+    }
+    float res = sh[0];
+    barrier();
+    return res;
+}
+
+void main()
+{
+    uint b = gl_WorkGroupID.x;
+    if (b >= pc.B) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = b * pc.C;
+    uint label = labels[b];
+    bool do_kl = (use_kl[b] != 0u) && (pc.kl_alpha > 0.0);
+    float ce_weight = do_kl ? (1.0 - pc.kl_alpha) : 1.0;
+
+    float mx_ce = -3.4e38;
+    for (uint c = tid; c < pc.C; c += 256u) {
+        float lc = pc.s * (cos_sim[base + c] - ((c == label) ? pc.margin : 0.0));
+        mx_ce = max(mx_ce, lc);
+    }
+    mx_ce = group_max(mx_ce);
+
+    float se_ce = 0.0;
+    for (uint c = tid; c < pc.C; c += 256u) {
+        float lc = pc.s * (cos_sim[base + c] - ((c == label) ? pc.margin : 0.0));
+        se_ce += exp(lc - mx_ce);
+    }
+    float lse_ce = mx_ce + log(group_sum(se_ce));
+
+    float inv_t = do_kl ? (1.0 / pc.kl_temp) : 0.0;
+    float lse_t = 0.0;
+    float lse_s = 0.0;
+    if (do_kl) {
+        float mx_t = -3.4e38;
+        float mx_s = -3.4e38;
+        for (uint c = tid; c < pc.C; c += 256u) {
+            mx_t = max(mx_t, teacher_logits[base + c] * inv_t);
+            mx_s = max(mx_s, pc.s * cos_sim[base + c] * inv_t);
+        }
+        mx_t = group_max(mx_t);
+        mx_s = group_max(mx_s);
+
+        float se_t = 0.0;
+        float se_s = 0.0;
+        for (uint c = tid; c < pc.C; c += 256u) {
+            se_t += exp(teacher_logits[base + c] * inv_t - mx_t);
+            se_s += exp(pc.s * cos_sim[base + c] * inv_t - mx_s);
+        }
+        lse_t = mx_t + log(group_sum(se_t));
+        lse_s = mx_s + log(group_sum(se_s));
+    }
+
+    float smooth_off = pc.label_smooth / float(pc.C);
+    float smooth_on = 1.0 - pc.label_smooth + smooth_off;
+    float ce_scale = ce_weight * pc.s / float(pc.total_batch);
+    float kl_grad_scale = pc.kl_alpha * pc.kl_temp * pc.s / float(pc.total_batch);
+    float kl_loss_scale = pc.kl_alpha * pc.kl_temp * pc.kl_temp;
+
+    float local_loss = 0.0;
+    for (uint c = tid; c < pc.C; c += 256u) {
+        float cs = cos_sim[base + c];
+        float lc = pc.s * (cs - ((c == label) ? pc.margin : 0.0));
+        float log_p_ce = lc - lse_ce;
+        float p_ce = exp(log_p_ce);
+        float tgt = (c == label) ? smooth_on : smooth_off;
+        local_loss += -ce_weight * tgt * log_p_ce;
+        float g = (p_ce - tgt) * ce_scale;
+
+        if (do_kl) {
+            float log_pt = teacher_logits[base + c] * inv_t - lse_t;
+            float pt = exp(log_pt);
+            float log_ps = pc.s * cs * inv_t - lse_s;
+            float ps = exp(log_ps);
+            local_loss += kl_loss_scale * pt * (log_pt - log_ps);
+            g += (ps - pt) * kl_grad_scale;
+        }
+        d_cos[base + c] = g;
+    }
+
+    float total_loss = group_sum(local_loss);
+    if (tid == 0u) {
+        loss[b] = total_loss;
+    }
+}
