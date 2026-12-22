@@ -18,7 +18,7 @@ English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) ·
 
 It combines two small parts:
 
-- **C11 host and shaders (`include/vkhost.h`, `src/vkhost.c`, `shaders/`).** Loads `libvulkan.so.1` on Linux or `vulkan-1.dll` on Windows at run time. Compiles 29 GLSL compute shaders into 356 SPIR-V binaries listed in `shaders/variants.txt`.
+- **C11 host and shaders (`include/vkhost.h`, `src/vkhost.c`, `shaders/`).** Loads `libvulkan.so.1` on Linux or `vulkan-1.dll` on Windows at run time. Compiles 34 GLSL compute shaders into 369 SPIR-V binaries listed in `shaders/variants.txt`, including GQA decode/prefill attention with FP16 KV-cache, batched argmax, and multi-row `t2` GEMV.
 - **Zero-dependency Rust crate (`little-vk`, `rust/`).** Calls `liblittle_vk` through raw FFI (`rust/ffi.rs`). Provides dense and quantized GEMM (`f32`, `q8`, `t2`), backward GEMM, `DeviceAdamW`, 8-bit 1-moment `DeviceSlimOptim` (`lion_slim.comp`), STE ternary QAT (`t2_qat_quant.comp`), per-loop activation checkpointing (`run_looped_mlp`), and `vk <-> gemm` `t2` weight repacking.
 
 Parameters, gradients, activations, and optimizer state stay in GPU memory while Rust emits structured JSON-lines logs ♡
@@ -52,7 +52,7 @@ sudo pacman -S --needed base-devel cmake vulkan-headers vulkan-icd-loader glslan
 
 Your system now has the C compiler, CMake, Vulkan headers, loader, and `glslang`.
 
-### 3. Build the C host library and 356 SPIR-V shaders
+### 3. Build the C host library and 369 SPIR-V shaders
 
 On Linux:
 
@@ -66,7 +66,7 @@ On Windows (with MinGW-w64 `bin` on `PATH` and Ninja):
 cmake -S . -B build -G Ninja && cmake --build build
 ```
 
-The build writes `build/liblittle_vk.so` on Linux (or `build/liblittle_vk.dll` on Windows) plus 356 SPIR-V files in `build/shaders/`.
+The build writes `build/liblittle_vk.so` on Linux (or `build/liblittle_vk.dll` on Windows) plus 369 SPIR-V files in `build/shaders/`.
 
 ### 4. Run the Rust parity test suite
 

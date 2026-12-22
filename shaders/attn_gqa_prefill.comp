@@ -1,0 +1,149 @@
+#version 450
+// Batched causal GQA prefill attention with inline FP16 KV-cache append.
+// Workgroup (h, q_idx) processes query head h in [0, n_heads) for chunk token q_idx in [0, seq_len),
+// attending causally over t in [0, start_pos + q_idx].
+// Supports head_dim <= 256 (e.g. 64, 128, 256) and arbitrary max_ctx.
+// Partitions t = 0..=cur_pos across subgroups (zero barriers inside the t loop)
+// with a single shared-memory online-softmax merge at the end.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer K { float k[]; };
+layout(std430, binding = 2) readonly buffer V { float v[]; };
+layout(std430, binding = 3) buffer KCache { float16_t k_cache[]; };
+layout(std430, binding = 4) buffer VCache { float16_t v_cache[]; };
+layout(std430, binding = 5) writeonly buffer Out { float out_buf[]; };
+
+layout(push_constant) uniform P {
+    uint start_pos;
+    uint seq_len;
+    uint max_ctx;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint layer_idx;
+    float scale;
+} pc;
+
+shared float s_m[8];
+shared float s_l[8];
+shared float s_acc[8][256];
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint q_idx = gl_WorkGroupID.y;
+    if (h >= pc.n_heads || q_idx >= pc.seq_len) return;
+
+    uint lane = gl_SubgroupInvocationID;
+    uint sg_size = gl_SubgroupSize;
+    uint sg_id = gl_SubgroupID;
+    uint n_sg = min(gl_NumSubgroups, 8u);
+
+    uint gqa_group = pc.n_heads / pc.n_kv_heads;
+    uint kv_h = h / gqa_group;
+    uint q_dim = pc.n_heads * pc.head_dim;
+    uint kv_dim = pc.n_kv_heads * pc.head_dim;
+    uint kv_head_off = kv_h * pc.head_dim;
+    uint layer_base = pc.layer_idx * pc.max_ctx * kv_dim;
+    uint cur_pos = pc.start_pos + q_idx;
+    uint cur_slot = layer_base + cur_pos * kv_dim + kv_head_off;
+    uint kv_in_cur = q_idx * kv_dim + kv_head_off;
+    uint q_base = q_idx * q_dim + h * pc.head_dim;
+
+    // Append current chunk token's K/V to FP16 cache once per KV head.
+    if ((h % gqa_group) == 0u && tid < pc.head_dim) {
+        k_cache[cur_slot + tid] = float16_t(k[kv_in_cur + tid]);
+        v_cache[cur_slot + tid] = float16_t(v[kv_in_cur + tid]);
+    }
+
+    // Load Q into registers (each subgroup holds the full head_dim across its lanes).
+    float q_reg[8];
+    float acc[8];
+    [[unroll]] for (uint j = 0u; j < 8u; j++) {
+        uint d = lane + j * sg_size;
+        if (d < pc.head_dim) {
+            q_reg[j] = q[q_base + d];
+        } else {
+            q_reg[j] = 0.0;
+        }
+        acc[j] = 0.0;
+    }
+
+    // Online softmax over this subgroup's strided slice of t = 0..=cur_pos.
+    // For t >= start_pos, read directly from K/V input buffers to avoid cross-workgroup race.
+    float m_local = -1.0e38;
+    float l_local = 0.0;
+
+    for (uint t = sg_id; t <= cur_pos; t += n_sg) {
+        bool in_chunk = (t >= pc.start_pos);
+        uint src_base = in_chunk
+            ? ((t - pc.start_pos) * kv_dim + kv_head_off)
+            : (layer_base + t * kv_dim + kv_head_off);
+
+        float partial = 0.0;
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            uint d = lane + j * sg_size;
+            if (d < pc.head_dim) {
+                float kv_k = in_chunk
+                    ? k[src_base + d]
+                    : float(k_cache[src_base + d]);
+                partial += q_reg[j] * kv_k;
+            }
+        }
+
+        float score = subgroupAdd(partial) * pc.scale;
+        float new_max = max(m_local, score);
+        float alpha = exp(m_local - new_max);
+        float beta = exp(score - new_max);
+        l_local = l_local * alpha + beta;
+        m_local = new_max;
+
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            uint d = lane + j * sg_size;
+            if (d < pc.head_dim) {
+                float kv_v = in_chunk
+                    ? v[src_base + d]
+                    : float(v_cache[src_base + d]);
+                acc[j] = acc[j] * alpha + beta * kv_v;
+            }
+        }
+    }
+
+    // Single shared-memory merge across subgroups.
+    if (sg_id < 8u) {
+        if (subgroupElect()) {
+            s_m[sg_id] = m_local;
+            s_l[sg_id] = l_local;
+        }
+        [[unroll]] for (uint j = 0u; j < 8u; j++) {
+            uint d = lane + j * sg_size;
+            if (d < pc.head_dim) {
+                s_acc[sg_id][d] = acc[j];
+            }
+        }
+    }
+    barrier();
+
+    if (tid < pc.head_dim) {
+        float m_global = s_m[0];
+        for (uint s = 1u; s < n_sg; s++) {
+            m_global = max(m_global, s_m[s]);
+        }
+        float l_global = 0.0;
+        float acc_global = 0.0;
+        for (uint s = 0u; s < n_sg; s++) {
+            float ls = s_l[s];
+            if (ls > 0.0) {
+                float w = exp(s_m[s] - m_global);
+                l_global += ls * w;
+                acc_global += s_acc[s][tid] * w;
+            }
+        }
+        out_buf[q_base + tid] = acc_global / l_global;
+    }
+}

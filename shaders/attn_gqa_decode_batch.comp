@@ -1,0 +1,120 @@
+#version 450
+// Batched causal GQA decode attention with inline FP16 KV-cache append.
+// Workgroup (h, b) processes query head h in [0, n_heads) for stream b in [0, batch_size).
+// Supports head_dim <= 256 (e.g. 64, 128, 256) and arbitrary max_ctx.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer K { float k[]; };
+layout(std430, binding = 2) readonly buffer V { float v[]; };
+layout(std430, binding = 3) buffer KCache { float16_t k_cache[]; };
+layout(std430, binding = 4) buffer VCache { float16_t v_cache[]; };
+layout(std430, binding = 5) writeonly buffer Out { float out_buf[]; };
+
+layout(push_constant) uniform P {
+    uint pos;
+    uint max_ctx;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint layer_idx;
+    float scale;
+    uint batch_size;
+} pc;
+
+shared float s_red[4];
+
+void main()
+{
+    uint tid = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    if (h >= pc.n_heads || b >= pc.batch_size) return;
+
+    uint gqa_group = pc.n_heads / pc.n_kv_heads;
+    uint kv_h = h / gqa_group;
+    uint q_dim = pc.n_heads * pc.head_dim;
+    uint kv_dim = pc.n_kv_heads * pc.head_dim;
+    uint kv_head_off = kv_h * pc.head_dim;
+    uint layer_base = (pc.layer_idx * pc.batch_size + b) * pc.max_ctx * kv_dim;
+    uint cur_slot = layer_base + pc.pos * kv_dim + kv_head_off;
+    uint kv_in_base = b * kv_dim + kv_head_off;
+    uint q_base = b * q_dim + h * pc.head_dim;
+
+    // Load Q into registers and append current K/V to FP16 cache (once per KV head).
+    float q_reg[4];
+    float acc[4];
+    bool write_kv = (h % gqa_group) == 0u;
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        uint d = tid + j * 64u;
+        if (d < pc.head_dim) {
+            q_reg[j] = q[q_base + d];
+            if (write_kv) {
+                k_cache[cur_slot + d] = float16_t(k[kv_in_base + d]);
+                v_cache[cur_slot + d] = float16_t(v[kv_in_base + d]);
+            }
+        } else {
+            q_reg[j] = 0.0;
+        }
+        acc[j] = 0.0;
+    }
+
+    // Online softmax over t = 0..=pos.
+    // For t == pos, read directly from K/V input buffers to avoid cross-workgroup race.
+    float m_val = -1.0e38;
+    float l_val = 0.0;
+
+    for (uint t = 0u; t <= pc.pos; t++) {
+        uint t_base = layer_base + t * kv_dim + kv_head_off;
+        float partial = 0.0;
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            uint d = tid + j * 64u;
+            if (d < pc.head_dim) {
+                float kv_k = (t == pc.pos)
+                    ? k[kv_in_base + d]
+                    : float(k_cache[t_base + d]);
+                partial += q_reg[j] * kv_k;
+            }
+        }
+
+        float sg_sum = subgroupAdd(partial);
+        float dot_val = sg_sum;
+        if (gl_NumSubgroups > 1u) {
+            if (subgroupElect()) s_red[gl_SubgroupID] = sg_sum;
+            barrier();
+            dot_val = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; s++) {
+                dot_val += s_red[s];
+            }
+            barrier();
+        }
+
+        float score = dot_val * pc.scale;
+        float new_max = max(m_val, score);
+        float alpha = exp(m_val - new_max);
+        float beta = exp(score - new_max);
+        l_val = l_val * alpha + beta;
+        m_val = new_max;
+
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
+            uint d = tid + j * 64u;
+            if (d < pc.head_dim) {
+                float kv_v = (t == pc.pos)
+                    ? v[kv_in_base + d]
+                    : float(v_cache[t_base + d]);
+                acc[j] = acc[j] * alpha + beta * kv_v;
+            }
+        }
+    }
+
+    float inv_l = 1.0 / l_val;
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        uint d = tid + j * 64u;
+        if (d < pc.head_dim) {
+            out_buf[q_base + d] = acc[j] * inv_l;
+        }
+    }
+}

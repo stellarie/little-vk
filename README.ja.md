@@ -18,7 +18,7 @@
 
 次の 2 つの小さな要素で構成されています。
 
-- **C11 ホストとシェーダー（`include/vkhost.h`、`src/vkhost.c`、`shaders/`）。** 実行時に Linux の `libvulkan.so.1` または Windows の `vulkan-1.dll` を動的に読み込みます。`shaders/variants.txt` に従い、29 個の GLSL コンピュートシェーダーを 356 本の SPIR-V バイナリへコンパイルします。
+- **C11 ホストとシェーダー（`include/vkhost.h`、`src/vkhost.c`、`shaders/`）。** 実行時に Linux の `libvulkan.so.1` または Windows の `vulkan-1.dll` を動的に読み込みます。`shaders/variants.txt` に従い、34 個の GLSL コンピュートシェーダーを 369 本の SPIR-V バイナリへコンパイルします（FP16 KV キャッシュ付き GQA デコード・プリフィル注意、バッチ argmax、複数行 `t2` GEMV を含む）。
 - **依存ゼロの Rust クレート（`little-vk`、`rust/`）。** 生の FFI（`rust/ffi.rs`）経由で `liblittle_vk` を呼び出します。密・量子化 GEMM（`f32`、`q8`、`t2`）、逆伝播 GEMM、`DeviceAdamW`、8-bit 1 モーメント `DeviceSlimOptim`（`lion_slim.comp`）、STE 三値 QAT（`t2_qat_quant.comp`）、ループ単位のアクティベーションチェックポイント（`run_looped_mlp`）、`vk <-> gemm` `t2` 重みリパッカーを提供します。
 
 パラメータ、勾配、アクティベーション、オプティマイザ状態はすべて GPU メモリに常駐し、Rust 側は構造化 JSON-lines ログを出力します ♡
@@ -52,7 +52,7 @@ sudo pacman -S --needed base-devel cmake vulkan-headers vulkan-icd-loader glslan
 
 C コンパイラ、CMake、Vulkan ヘッダー、ローダー、`glslang` が揃います。
 
-### 3. C ホストライブラリと 356 本の SPIR-V シェーダーをビルドする
+### 3. C ホストライブラリと 369 本の SPIR-V シェーダーをビルドする
 
 Linux:
 
@@ -66,7 +66,7 @@ Windows（MinGW-w64 の `bin` を `PATH` に追加し、Ninja を導入済みで
 cmake -S . -B build -G Ninja && cmake --build build
 ```
 
-Linux では `build/liblittle_vk.so`（Windows では `build/liblittle_vk.dll`）と、`build/shaders/` 配下に 356 本の SPIR-V ファイルが生成されます。
+Linux では `build/liblittle_vk.so`（Windows では `build/liblittle_vk.dll`）と、`build/shaders/` 配下に 369 本の SPIR-V ファイルが生成されます。
 
 ### 4. Rust パリティテストを実行する
 

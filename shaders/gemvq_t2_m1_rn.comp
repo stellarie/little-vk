@@ -1,0 +1,100 @@
+#version 450
+// Multi-row-per-lane T2 (2-bit ternary) M=1 GEMV.
+// Each group of LPR lanes processes RN consecutive output rows, loading the 128-element
+// int8 activation block (x0..x7 + xsum) ONCE into registers and reusing it across RN rows.
+// LPR must divide the wave size (16 or 32 on RDNA2 Wave32/Wave64); reduction uses
+// subgroupClusteredAdd with zero shared-memory barriers.
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+#ifndef LPR
+#define LPR 32
+#endif
+#ifndef RN
+#define RN 4
+#endif
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer W { uvec4 w[]; };
+layout(std430, binding = 1) readonly buffer S { float16_t sc[]; };
+layout(std430, binding = 2) readonly buffer Xq { ivec4 xq[]; };
+layout(std430, binding = 3) readonly buffer Xs { float xs[]; };
+layout(std430, binding = 4) readonly buffer Xsum { int xsum[]; };
+layout(std430, binding = 5) buffer Y { float y[]; };
+layout(std430, binding = 6) readonly buffer R { float res[]; };
+
+layout(push_constant) uniform P {
+    uint N;    // output rows
+    uint M;    // tokens (1)
+    uint nb;   // blocks per row (K / 128)
+    uint ldy;  // row pitch of Y and res in floats
+} pc;
+
+#define GROUPS_PER_WG (64 / LPR)
+#define ROWS_PER_WG (GROUPS_PER_WG * RN)
+
+int dot_t2_word(uint u, ivec4 xv, int s)
+{
+    s = dotPacked4x8AccSatEXT(int(u & 0x03030303u), xv.x, s);
+    s = dotPacked4x8AccSatEXT(int((u >> 2) & 0x03030303u), xv.y, s);
+    s = dotPacked4x8AccSatEXT(int((u >> 4) & 0x03030303u), xv.z, s);
+    s = dotPacked4x8AccSatEXT(int((u >> 6) & 0x03030303u), xv.w, s);
+    return s;
+}
+
+void main()
+{
+    uint lid = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    uint sub = lid % uint(LPR);
+    uint grp = lid / uint(LPR);
+    uint row0 = gl_WorkGroupID.x * uint(ROWS_PER_WG) + grp * uint(RN);
+
+    float acc[RN];
+    [[unroll]] for (uint r = 0u; r < uint(RN); r++) acc[r] = 0.0;
+
+    for (uint b = sub; b < pc.nb; b += uint(LPR)) {
+        uint xb = b * 8u;
+        ivec4 x0 = xq[xb + 0u];
+        ivec4 x1 = xq[xb + 1u];
+        ivec4 x2 = xq[xb + 2u];
+        ivec4 x3 = xq[xb + 3u];
+        ivec4 x4 = xq[xb + 4u];
+        ivec4 x5 = xq[xb + 5u];
+        ivec4 x6 = xq[xb + 6u];
+        ivec4 x7 = xq[xb + 7u];
+        int xsum_b = xsum[b];
+
+        [[unroll]] for (uint r = 0u; r < uint(RN); r++) {
+            uint n = min(row0 + r, pc.N - 1u);
+            uint wi = (n * pc.nb + b) * 2u;
+            uvec4 wa = w[wi];
+            uvec4 wb = w[wi + 1u];
+            float scale = float(sc[n * pc.nb + b]);
+
+            int s = dot_t2_word(wa.x, x0, 0);
+            s = dot_t2_word(wa.y, x1, s);
+            s = dot_t2_word(wa.z, x2, s);
+            s = dot_t2_word(wa.w, x3, s);
+            s = dot_t2_word(wb.x, x4, s);
+            s = dot_t2_word(wb.y, x5, s);
+            s = dot_t2_word(wb.z, x6, s);
+            s = dot_t2_word(wb.w, x7, s);
+            s -= xsum_b;
+            acc[r] += float(s) * scale;
+        }
+    }
+
+    float xscale = xs[0];
+    [[unroll]] for (uint r = 0u; r < uint(RN); r++) {
+        float s = subgroupClusteredAdd(acc[r], uint(LPR));
+        uint nn = row0 + r;
+        if (sub == 0u && nn < pc.N) {
+            float v = s * xscale;
+#ifdef EPI_RES
+            v += res[nn];
+#endif
+            y[nn] = v;
+        }
+    }
+}

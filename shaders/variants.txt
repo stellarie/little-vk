@@ -74,6 +74,8 @@ gemvq_t2_m1_l1|gemv_q.comp|7|16|FMT_T2=1 MT=1 LPR=1
 gemvq_t2_m1_l2|gemv_q.comp|7|16|FMT_T2=1 MT=1 LPR=2
 gemvq_t2_m1_l4|gemv_q.comp|7|16|FMT_T2=1 MT=1 LPR=4
 gemvq_t2_m1_l8|gemv_q.comp|7|16|FMT_T2=1 MT=1 LPR=8
+gemvq_t2_m1_l16|gemv_q.comp|7|16|FMT_T2=1 MT=1 LPR=16
+gemvq_t2_m1_l32|gemv_q.comp|7|16|FMT_T2=1 MT=1 LPR=32
 gemvq_t2_m2_l1|gemv_q.comp|7|16|FMT_T2=1 MT=2 LPR=1
 gemvq_t2_m2_l2|gemv_q.comp|7|16|FMT_T2=1 MT=2 LPR=2
 gemvq_t2_m2_l4|gemv_q.comp|7|16|FMT_T2=1 MT=2 LPR=4
@@ -94,6 +96,13 @@ gemvq_t2_m1_l1_res|gemv_q.comp|7|16|FMT_T2=1 MT=1 LPR=1 EPI_RES=1
 gemvq_t2_m1_l2_res|gemv_q.comp|7|16|FMT_T2=1 MT=1 LPR=2 EPI_RES=1
 gemvq_t2_m1_l4_res|gemv_q.comp|7|16|FMT_T2=1 MT=1 LPR=4 EPI_RES=1
 gemvq_t2_m1_l8_res|gemv_q.comp|7|16|FMT_T2=1 MT=1 LPR=8 EPI_RES=1
+gemvq_t2_m1_l16_res|gemv_q.comp|7|16|FMT_T2=1 MT=1 LPR=16 EPI_RES=1
+gemvq_t2_m1_l32_res|gemv_q.comp|7|16|FMT_T2=1 MT=1 LPR=32 EPI_RES=1
+gemvq_t2_m2_l8_res|gemv_q.comp|7|16|FMT_T2=1 MT=2 LPR=8 EPI_RES=1
+gemvq_t2_m4_l8_res|gemv_q.comp|7|16|FMT_T2=1 MT=4 LPR=8 EPI_RES=1
+gemvq_t2_m8_l8_res|gemv_q.comp|7|16|FMT_T2=1 MT=8 LPR=8 EPI_RES=1
+gemvq_t2_m1_rn4_l16|gemvq_t2_m1_rn.comp|7|16|RN=4 LPR=16
+gemvq_t2_m1_rn4_l16_res|gemvq_t2_m1_rn.comp|7|16|RN=4 LPR=16 EPI_RES=1
 gemm_f32_b16x64_t4|gemm_fp.comp|6|32|BM=16 BN=64 TM=4 
 gemm_f32_b32x32_t4|gemm_fp.comp|6|32|BM=32 BN=32 TM=4 
 gemm_f32_b32x64_t4|gemm_fp.comp|6|32|BM=32 BN=64 TM=4 
@@ -355,3 +364,7 @@ adamw|adamw.comp|4|40|
 f32_to_f16|f32_to_f16.comp|2|4|
 lion_slim|lion_slim.comp|4|32|
 t2_qat_quant|t2_qat_quant.comp|2|16|
+attn_gqa_decode|attn_gqa_decode.comp|6|28|
+attn_gqa_decode_batch|attn_gqa_decode_batch.comp|6|32|
+attn_gqa_prefill|attn_gqa_prefill.comp|6|32|
+argmax_batch|argmax_batch.comp|2|4|

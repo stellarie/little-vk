@@ -18,7 +18,7 @@
 
 它由两个精简部分组成：
 
-- **C11 宿主与着色器（`include/vkhost.h`、`src/vkhost.c`、`shaders/`）。** 运行时动态加载 Linux 的 `libvulkan.so.1` 或 Windows 的 `vulkan-1.dll`。按 `shaders/variants.txt` 将 29 个 GLSL 计算着色器编译为 356 个 SPIR-V 二进制文件。
+- **C11 宿主与着色器（`include/vkhost.h`、`src/vkhost.c`、`shaders/`）。** 运行时动态加载 Linux 的 `libvulkan.so.1` 或 Windows 的 `vulkan-1.dll`。按 `shaders/variants.txt` 将 34 个 GLSL 计算着色器编译为 369 个 SPIR-V 二进制文件，涵盖带 FP16 KV 缓存的 GQA 解码/预填充注意力、批量 argmax 与多行 `t2` GEMV。
 - **零依赖 Rust crate（`little-vk`、`rust/`）。** 通过原生 FFI（`rust/ffi.rs`）调用 `liblittle_vk`。提供稠密与量化 GEMM（`f32`、`q8`、`t2`）、反向 GEMM、`DeviceAdamW`、8-bit 单动量 `DeviceSlimOptim`（`lion_slim.comp`）、STE 三值 QAT（`t2_qat_quant.comp`）、逐循环激活检查点（`run_looped_mlp`）以及 `vk <-> gemm` `t2` 权重重排。
 
 参数、梯度、激活值与优化器状态全部驻留在 GPU 显存中，Rust 端输出结构化 JSON-lines 日志 ♡
@@ -52,7 +52,7 @@ sudo pacman -S --needed base-devel cmake vulkan-headers vulkan-icd-loader glslan
 
 此时系统已安装 C 编译器、CMake、Vulkan 头文件、加载器与 `glslang`。
 
-### 3. 构建 C 宿主库与 356 个 SPIR-V 着色器
+### 3. 构建 C 宿主库与 369 个 SPIR-V 着色器
 
 Linux：
 
@@ -66,7 +66,7 @@ Windows（确保 MinGW-w64 `bin` 目录在 `PATH` 中，并已安装 Ninja）：
 cmake -S . -B build -G Ninja && cmake --build build
 ```
 
-构建将在 Linux 下生成 `build/liblittle_vk.so`（Windows 下为 `build/liblittle_vk.dll`），并在 `build/shaders/` 中生成 356 个 SPIR-V 文件。
+构建将在 Linux 下生成 `build/liblittle_vk.so`（Windows 下为 `build/liblittle_vk.dll`），并在 `build/shaders/` 中生成 369 个 SPIR-V 文件。
 
 ### 4. 运行 Rust 一致性测试集
 
