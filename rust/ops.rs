@@ -379,7 +379,7 @@ pub fn record_swiglu(
 ) -> Result<(), String> {
     let pipe = shaders.get("act_swiglu")?;
     let push = SwiGluPush { f, kp: f, lda: 2 * f, up_off: f, ldo: f };
-    cmd.dispatch(pipe, &[gu, out], None, Some(&push), ceil_div(f, 256), rows, 1)
+    cmd.dispatch(pipe, &[gu, out], None, Some(&push), ceil_div(f, 64), rows, 1)
 }
 
 pub fn record_swiglu_bw(
@@ -393,7 +393,7 @@ pub fn record_swiglu_bw(
 ) -> Result<(), String> {
     let pipe = shaders.get("act_swiglu_bw")?;
     let push = SwiGluBwPush { f, lda: 2 * f, ldo: f };
-    cmd.dispatch(pipe, &[gu, dout, dgu], None, Some(&push), ceil_div(f, 256), rows, 1)
+    cmd.dispatch(pipe, &[gu, dout, dgu], None, Some(&push), ceil_div(f, 64), rows, 1)
 }
 
 pub fn record_axpy(
